@@ -28,6 +28,7 @@ except ImportError:
     WHISPER_AVAILABLE = False
 
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "studio_config.json")
+LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 
 SAFE_WORDS = {
     "или", "в", "общем", "чего", "там", "человек", "люди", "что", "его", "без", "просто", 
@@ -57,6 +58,28 @@ def find_ffmpeg():
     if os.path.exists(cwd_ffmpeg):
         return cwd_ffmpeg
     return shutil.which("ffmpeg") or "ffmpeg"
+
+def open_run_log(prefix="studio"):
+    """Открывает файл лога запуска. Возвращает (путь, файл) или (None, None), если папка недоступна."""
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        name = f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}.log"
+        path = os.path.join(LOG_DIR, name)
+        return path, open(path, "a", encoding="utf-8", buffering=1)
+    except Exception:
+        return None, None
+
+def prune_run_logs(keep=100):
+    """Держит в logs/ последние keep файлов, чтобы папка не росла бесконечно."""
+    try:
+        names = sorted(n for n in os.listdir(LOG_DIR) if n.endswith(".log"))
+        for n in names[:-keep]:
+            try:
+                os.remove(os.path.join(LOG_DIR, n))
+            except OSError:
+                pass
+    except Exception:
+        pass
 
 def _config_value(key, default):
     try:
@@ -1412,6 +1435,10 @@ class UnifiedDotaStudioApp:
         self.root = root
         self.root.title("Dota 2 Studio | Монтаж матчей + Реакции/Кейсы + Shorts + Цензор")
 
+        # лог запуска в logs/: после падения или долгого рендера есть что посмотреть
+        prune_run_logs()
+        self.log_path, self._log_fh = open_run_log("studio")
+
         # Окно подстраивается под экран (в т.ч. при масштабировании Windows)
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         win_w = max(820, min(1080, sw - 40))
@@ -1428,6 +1455,9 @@ class UnifiedDotaStudioApp:
 
         self.setup_ui()
         self.load_settings()
+
+        if getattr(self, "log_path", None):
+            self.log(f"[СИСТЕМА] Лог этого запуска: {self.log_path}")
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
@@ -1886,6 +1916,12 @@ class UnifiedDotaStudioApp:
 
     def on_close(self):
         self.save_settings()
+        try:
+            if getattr(self, "_log_fh", None) is not None:
+                self._log_fh.close()
+                self._log_fh = None
+        except Exception:
+            pass
         self.root.destroy()
 
     # ---------------- ВКЛАДКА 1: МОНТАЖ МАТЧА ----------------
@@ -4083,7 +4119,15 @@ class UnifiedDotaStudioApp:
 
     def log(self, message):
         timestamp = time.strftime("[%H:%M:%S] ")
-        self.root.after(0, self._append_log, timestamp + message + "\n")
+        line = timestamp + message + "\n"
+        fh = getattr(self, "_log_fh", None)
+        if fh is not None:
+            try:
+                fh.write(line)
+                fh.flush()
+            except Exception:
+                pass
+        self.root.after(0, self._append_log, line)
 
     def _append_log(self, text):
         self.log_text.insert(tk.END, text); self.log_text.see(tk.END)

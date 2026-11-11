@@ -7,3 +7,4 @@
 !vod_cutter_gui.py
 
 # ffmpeg.exe (~100 МБ) в репозиторий не кладём — качается отдельно
+!vod_cutter_cli.py
