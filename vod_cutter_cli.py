@@ -10,6 +10,7 @@
 Команды:
     doctor   — проверка окружения: ffmpeg, QSV, whisper, диск, ключ, шрифты
     montage  — монтаж матча/серии (вкладка 1)
+    cache    — сколько занимает кэш расшифровок и очистка
 
 Примеры:
     python vod_cutter_cli.py doctor
@@ -202,7 +203,7 @@ def _collect_doctor_checks(core, config_path, quick=False, check_api=False):
         "" if has_whisper else
         "Без него не работают цензура, умный добор и описания: pip install faster-whisper")
 
-    # скачанные модели whisper
+    # модели whisper
     if has_whisper:
         try:
             hf = os.environ.get("HF_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "huggingface")
@@ -219,6 +220,14 @@ def _collect_doctor_checks(core, config_path, quick=False, check_api=False):
                     "Первая расшифровка скачает base (~75 МБ) — нужен интернет")
         except Exception as e:
             add("Модели whisper", WARN, f"не удалось посмотреть кэш: {e}")
+
+    # кэш расшифровок
+    try:
+        n_files, n_bytes = core.transcript_cache_stats()
+        add("Кэш расшифровок", OK, f"{n_files} файлов, {n_bytes / 1024 / 1024:.1f} МБ",
+            "" if n_files else "Пока пусто — заполнится при первом описании или умном доборе")
+    except Exception as e:
+        add("Кэш расшифровок", WARN, f"не удалось посчитать: {e}")
 
     # временная папка и диск
     temp_dir = getattr(core, "TEMP_DIR", tempfile.gettempdir())
@@ -778,6 +787,25 @@ def _run_montage(core, cfg, plan, config_path):
 
 # ------------------------------------------------------------------------ main
 
+def cmd_cache(args):
+    _setup_stdout()
+    core = _core()
+    if args.clear:
+        core.clear_transcript_cache()
+        if not args.json:
+            print("Кэш расшифровок очищен.")
+    n_files, n_bytes = core.transcript_cache_stats()
+    if args.json:
+        _dump_json({"ok": True, "command": "cache", "files": n_files, "bytes": n_bytes,
+                    "dir": core.TRANSCRIPT_CACHE_DIR, "cleared": bool(args.clear)})
+    else:
+        print(f"Кэш расшифровок: {n_files} файлов, {n_bytes / 1024 / 1024:.1f} МБ")
+        print(f"Папка: {core.TRANSCRIPT_CACHE_DIR}")
+        if not n_files:
+            print("Пусто. Заполнится, когда впервые сгенерируете описание или включите умный добор.")
+    return EXIT_OK
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="vod_cutter_cli.py",
@@ -789,6 +817,7 @@ def build_parser():
             "  python vod_cutter_cli.py doctor --json --check-api\n"
             "  python vod_cutter_cli.py montage --input in.mp4 --output out.mp4 --minutes 48 --dry-run\n"
             "  python vod_cutter_cli.py montage --input in.mp4 --output out.mp4 --map 00:03:47-01:24:33\n"
+            "  python vod_cutter_cli.py cache --clear\n"
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -799,6 +828,11 @@ def build_parser():
     d.add_argument("--quick", action="store_true", help="без реального теста QSV и импорта whisper")
     d.add_argument("--check-api", action="store_true", help="проверить ключ DeepSeek запросом к API")
     d.set_defaults(func=cmd_doctor)
+
+    c = sub.add_parser("cache", help="кэш расшифровок: статистика и очистка")
+    c.add_argument("--clear", action="store_true", help="удалить все сохранённые расшифровки")
+    c.add_argument("--json", action="store_true", help="вывод в JSON")
+    c.set_defaults(func=cmd_cache)
 
     m = sub.add_parser("montage", help="монтаж матча/серии без GUI")
     m.add_argument("--input", "-i", help="исходный VOD")

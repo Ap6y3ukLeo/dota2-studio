@@ -2,6 +2,7 @@ import os
 import sys
 import re
 import json
+import hashlib
 import shutil
 import subprocess
 import threading
@@ -671,6 +672,74 @@ def insert_ad_at(video_path, ad_path, at_sec, out_path, ffmpeg_bin, total_hint=N
             raise RuntimeError("Не удалось вставить рекламу:\n" + r.stderr.strip()[-400:])
     return out_path
 
+WHISPER_MODEL_NAME = "base"
+TRANSCRIPT_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache", "transcripts")
+
+def _cache_key(video_path, extra=""):
+    """Ключ кэша: путь + размер + mtime + модель. Файл изменился — ключ другой."""
+    try:
+        st = os.stat(video_path)
+        raw = f"{os.path.abspath(video_path)}|{st.st_size}|{int(st.st_mtime)}|{WHISPER_MODEL_NAME}|{extra}"
+    except OSError:
+        return None
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
+
+def _cache_load(key):
+    if not key:
+        return None
+    path = os.path.join(TRANSCRIPT_CACHE_DIR, key + ".json")
+    try:
+        if time.time() - os.path.getmtime(path) > 30 * 86400:
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+def _cache_save(key, payload):
+    if not key:
+        return
+    try:
+        os.makedirs(TRANSCRIPT_CACHE_DIR, exist_ok=True)
+        path = os.path.join(TRANSCRIPT_CACHE_DIR, key + ".json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, path)
+        _prune_transcript_cache()
+    except Exception:
+        pass
+
+def _prune_transcript_cache(keep=300):
+    try:
+        files = [os.path.join(TRANSCRIPT_CACHE_DIR, n) for n in os.listdir(TRANSCRIPT_CACHE_DIR)
+                 if n.endswith(".json")]
+        files.sort(key=os.path.getmtime, reverse=True)
+        for f in files[keep:]:
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+def transcript_cache_stats():
+    """(сколько файлов, сколько байт) — для doctor и CLI."""
+    try:
+        files = [os.path.join(TRANSCRIPT_CACHE_DIR, n) for n in os.listdir(TRANSCRIPT_CACHE_DIR)
+                 if n.endswith(".json")]
+        return len(files), sum(os.path.getsize(f) for f in files)
+    except Exception:
+        return 0, 0
+
+def clear_transcript_cache():
+    try:
+        for n in os.listdir(TRANSCRIPT_CACHE_DIR):
+            if n.endswith(".json"):
+                os.remove(os.path.join(TRANSCRIPT_CACHE_DIR, n))
+    except Exception:
+        pass
+
 _WHISPER_MODEL = None
 
 def get_whisper_model():
@@ -683,12 +752,16 @@ def get_whisper_model():
             has_cuda = torch.cuda.is_available()
         except Exception:
             pass
-        _WHISPER_MODEL = WhisperModel("base", device="cuda" if has_cuda else "cpu",
+        _WHISPER_MODEL = WhisperModel(WHISPER_MODEL_NAME, device="cuda" if has_cuda else "cpu",
                                       compute_type="float16" if has_cuda else "int8", cpu_threads=4)
     return _WHISPER_MODEL
 
 def transcribe_range(video_path, start_sec, dur, log=None):
-    """Текст куска видео [start, start+dur] одной строкой."""
+    """Текст куска видео [start, start+dur] одной строкой. Результат кэшируется."""
+    key = _cache_key(video_path, f"range|{float(start_sec):.2f}|{float(dur):.2f}")
+    cached = _cache_load(key)
+    if cached is not None:
+        return str(cached.get("text", ""))
     ff = find_ffmpeg()
     tmp = os.path.join(TEMP_DIR, f"range_{int(time.time()*1000)}_{int(start_sec)}.wav")
     subprocess.run([ff, "-y", "-ss", f"{start_sec:.2f}", "-t", f"{dur:.2f}", "-i", video_path,
@@ -697,7 +770,7 @@ def transcribe_range(video_path, start_sec, dur, log=None):
         return ""
     try:
         segments, _ = get_whisper_model().transcribe(tmp, language="ru", vad_filter=True, beam_size=1)
-        return " ".join((s.text or "").strip() for s in segments).strip()
+        text = " ".join((s.text or "").strip() for s in segments).strip()
     except Exception:
         return ""
     finally:
@@ -705,6 +778,9 @@ def transcribe_range(video_path, start_sec, dur, log=None):
             os.remove(tmp)
         except Exception:
             pass
+    _cache_save(key, {"text": text, "video": os.path.abspath(video_path),
+                      "model": WHISPER_MODEL_NAME, "created": time.time()})
+    return text
 
 def deepseek_pick_shorts(pool, video_path, short_dur, api_key, count, log=None):
     """Оценивает кандидатов по расшифровке и возвращает лучшие count моментов."""
@@ -1176,9 +1252,15 @@ def deepseek_chat(prompt, api_key, system=None, model="deepseek-chat", max_token
         raise RuntimeError("DeepSeek ответил неожиданным форматом")
 
 def transcribe_segments(video_path, log=None):
-    """Расшифровка речи с таймкодами: список (секунды, текст)."""
+    """Расшифровка речи с таймкодами: список (секунды, текст). Результат кэшируется."""
     if not WHISPER_AVAILABLE:
         raise RuntimeError("faster-whisper не установлен — расшифровать нечем")
+    key = _cache_key(video_path, "segments")
+    cached = _cache_load(key)
+    if cached and cached.get("rows"):
+        if log:
+            log(f"[КЭШ] Расшифровка уже есть ({len(cached['rows'])} фрагментов) — не трачу время.")
+        return [(float(t), str(x)) for t, x in cached["rows"]]
     ff = find_ffmpeg()
     tmp_wav = os.path.join(TEMP_DIR, f"desc_{int(time.time()*1000)}.wav")
     subprocess.run([ff, "-y", "-i", video_path, "-vn", "-acodec", "pcm_s16le",
@@ -1208,6 +1290,9 @@ def transcribe_segments(video_path, log=None):
             pass
     if log:
         log(f"[ОПИСАНИЕ] Распознано фрагментов: {len(rows)}")
+    _cache_save(key, {"video": os.path.abspath(video_path), "model": WHISPER_MODEL_NAME,
+                      "rows": [[round(float(t), 3), txt] for t, txt in rows],
+                      "created": time.time()})
     return rows
 
 def read_chapters(video_path):
