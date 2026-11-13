@@ -527,7 +527,7 @@ def transcribe_speech_intervals(video_path, windows, logger=None):
             for seg in segments:
                 for w in (seg.words or []):
                     a, b = w0 + w.start, w0 + w.end
-                    if phrases and a - phrases[-1][1] < 0.7:
+                    if phrases and a - phrases[-1][1] < 1.0:
                         phrases[-1][1] = max(phrases[-1][1], b)
                     else:
                         phrases.append([a, b])
@@ -545,6 +545,20 @@ def transcribe_speech_intervals(video_path, windows, logger=None):
 
     return [tuple(p) for p in phrases]
 
+def adjust_cuts_to_speech(segments, phrases, limit, tail=3.0, lead=0.4, max_back=12.0, max_fwd=20.0):
+    """Двигает границы кусков так, чтобы не рвать речь:
+    начало — к началу фразы (не дальше max_back), конец — до конца фразы + tail (не дальше max_fwd)."""
+    result = []
+    for s, e in segments:
+        ns, ne = s, e
+        for a, b in phrases:
+            if a <= s <= b:
+                ns = max(0.0, min(ns, max(a - lead, s - max_back)))
+            if a <= e <= b:
+                ne = min(limit, max(ne, min(b + tail, e + max_fwd)))
+        result.append([ns, ne])
+    return result
+
 def extend_cuts_to_speech(segments, phrases, limit, tail=3.0):
     """Если конец куска попадает на речь — тянем до конца фразы + tail (но не дальше limit)."""
     result = []
@@ -556,51 +570,192 @@ def extend_cuts_to_speech(segments, phrases, limit, tail=3.0):
         result.append([s, end])
     return result
 
+def write_intro_sound(path, dur=4.0, sr=44100):
+    """Синтезирует звук заставки: райзер, удар, вжухи, щелчок. Без внешних сэмплов."""
+    n = int(dur * sr)
+    t = np.arange(n) / sr
+    out = np.zeros(n, dtype=np.float32)
+    rng = np.random.default_rng(7)
+
+    def noise(seconds):
+        return rng.normal(0, 1, max(1, int(seconds * sr))).astype(np.float32)
+
+    def add(sig, at, gain=1.0):
+        i = int(at * sr)
+        if i >= n:
+            return
+        j = min(n, i + len(sig))
+        out[i:j] += sig[: j - i] * gain
+
+    # райзер перед ударом: шум + свип вверх
+    rd = 0.32
+    ln = int(rd * sr)
+    ramp = (np.linspace(0, 1, ln) ** 2).astype(np.float32)
+    riser = noise(rd) * ramp * 0.45
+    sweep = np.sin(2 * np.pi * np.cumsum(np.linspace(180, 1400, ln)) / sr) * ramp * 0.30
+    add((riser + sweep).astype(np.float32), 0.0)
+
+    # удар: низкий бум + щелчок
+    idl = int(0.75 * sr)
+    tt = np.arange(idl) / sr
+    add((np.sin(2 * np.pi * 62 * tt) * np.exp(-tt * 9) * 0.9).astype(np.float32), 0.30)
+    cl = int(0.06 * sr)
+    add((noise(0.06) * np.exp(-np.arange(cl) / sr * 55) * 0.45).astype(np.float32), 0.30)
+
+    # вжухи полос
+    for at, g in ((0.38, 0.9), (0.62, 0.7), (0.90, 0.6)):
+        wd = 0.30
+        wl = int(wd * sr)
+        env = (np.sin(np.linspace(0, np.pi, wl)) ** 2).astype(np.float32)
+        w = noise(wd)[:wl] * env
+        k = 12
+        w = np.convolve(w, np.ones(k) / k, mode="same")
+        add(w.astype(np.float32), at, g * 1.6)
+
+    # щелчок на появлении текста
+    pl = int(0.12 * sr)
+    pt = np.arange(pl) / sr
+    add((np.sin(2 * np.pi * 880 * pt) * np.exp(-pt * 38) * 0.28).astype(np.float32), 1.12)
+
+    # вжух на выходе — чтобы переход в ролик не был резким
+    od = 0.5
+    ol = int(od * sr)
+    oenv = (np.sin(np.linspace(0, np.pi, ol)) ** 2).astype(np.float32)
+    ow = noise(od)[:ol] * oenv
+    ow = np.convolve(ow, np.ones(10) / 10, mode="same")
+    add(ow.astype(np.float32), max(0.0, dur - 0.55), 0.9)
+
+    # тихий низкий фон на всю длину
+    out += (np.sin(2 * np.pi * 55 * t) * 0.09 * (1 - t / dur)).astype(np.float32)
+
+    fl = int(0.35 * sr)
+    if fl < n:
+        out[-fl:] *= np.linspace(1, 0, fl, dtype=np.float32)
+
+    peak = float(np.max(np.abs(out))) or 1.0
+    out = (out / peak * 0.85).astype(np.float32)
+    wavfile.write(path, sr, np.stack([out, out], axis=1))
+    return path
+
 def make_tg_intro(avatar_path, link, out_path, ffmpeg_bin, dur=4.0):
-    """Анимированная вставка-заставка с логотипом и ссылкой на ТГК: 1920x1080, 60 fps, dur секунд."""
+    """Анимированная заставка: логотип, призыв подписаться, ссылка на ТГК. Со звуком."""
     font = "C\\:/Windows/Fonts/arialbd.ttf"
     if not os.path.exists("C:/Windows/Fonts/arialbd.ttf"):
         font = find_system_font()
     link = (link or "").replace("'", "").replace(":", r"\:")
+    avatar_path = remove_fake_checkerboard_transparency(avatar_path, None)
+
+    # у картинки может быть настоящая прозрачность или чёрный фон — от этого зависит фильтр
+    logo_has_alpha = False
+    try:
+        probe_img = imread_unicode(avatar_path)
+        if probe_img is not None and probe_img.ndim == 3 and probe_img.shape[2] == 4:
+            logo_has_alpha = float((probe_img[:, :, 3] < 30).mean()) > 0.05
+    except Exception:
+        pass
+    if logo_has_alpha:
+        logo_chain = "[src2]scale=620:620:force_original_aspect_ratio=decrease,format=rgba[logo];"
+    else:
+        logo_chain = ("[src2]scale=620:620:force_original_aspect_ratio=decrease,"
+                      "format=rgba,colorkey=0x000000:0.14:0.03[logo];")
 
     fc = (
         f"color=c=black:s=1920x1080:r=60:d={dur}[bg];"
         "[0:v]split=2[src1][src2];"
         "[src1]scale=1500:1500:force_original_aspect_ratio=increase,crop=1500:1500,"
         "gblur=sigma=80,format=rgba,colorchannelmixer=aa=0.30[glow];"
-        "[src2]scale=760:760:force_original_aspect_ratio=decrease,"
-        "pad=760:760:(ow-iw)/2:(oh-ih)/2:color=black,"
-        "colorkey=0x000000:0.14:0.03,format=rgba[logo];"
-        "[bg][glow]overlay=(W-w)/2:(H-h)/2[g1];"
-        "[g1][logo]overlay=(W-w)/2:80[base];"
+        + logo_chain +
+        "[bg][glow]overlay=(W-w)/2:-30[g1];"
+        "[g1][logo]overlay=(W-w)/2:70[base];"
         "[base]zoompan=z='if(lt(on,18),1+0.35*pow(1-on/18,2),1+0.05*(on-18)/222)':"
         "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1920x1080:fps=60[z];"
         f"color=c=0xFFD400:s=900x9:r=60:d={dur}[s1];"
-        "[z][s1]overlay=x='-900+3000*t':y=300:enable='between(t,0.28,0.85)'[k1];"
+        "[z][s1]overlay=x='-900+3000*t':y=250:enable='between(t,0.28,0.85)'[k1];"
         f"color=c=0xFF00AA:s=700x7:r=60:d={dur}[s2];"
-        "[k1][s2]overlay=x='1920-2600*t':y=760:enable='between(t,0.42,0.95)'[k2];"
+        "[k1][s2]overlay=x='1920-2600*t':y=640:enable='between(t,0.42,0.95)'[k2];"
         f"color=c=0x00E5FF:s=700x7:r=60:d={dur}[s3];"
-        "[k2][s3]overlay=x='-700+2600*t':y=800:enable='between(t,0.52,1.05)'[k3];"
+        "[k2][s3]overlay=x='-700+2600*t':y=670:enable='between(t,0.52,1.05)'[k3];"
         f"color=c=white:s=1920x1080:r=60:d={dur},format=rgba,colorchannelmixer=aa=0.8[fl];"
         "[k3][fl]overlay=enable='between(t,0.28,0.33)'[k4];"
-        f"[k4]drawtext=fontfile='{font}':text='ТГК':fontcolor=white:fontsize=44:"
-        "x=(w-tw)/2:y=880:alpha='if(lt(t,1.0),0,min(1,(t-1.0)/0.3))'[d1];"
-        f"[d1]drawtext=fontfile='{font}':text='{link}':fontcolor=0xFFD400:fontsize=64:"
-        "x=(w-tw)/2:y='945+40*(1-min(1,(t-1.15)/0.35))':"
+        f"[k4]drawtext=fontfile='{font}':text='ПОДПИШИСЬ':fontcolor=0xFFD400:fontsize=86:"
+        "x=(w-tw)/2:y='745+45*(1-min(1,(t-0.95)/0.35))':"
+        "alpha='if(lt(t,0.95),0,min(1,(t-0.95)/0.35))'[d1];"
+        f"[d1]drawtext=fontfile='{font}':text='{link}':fontcolor=white:fontsize=46:"
+        "x=(w-tw)/2:y='885+30*(1-min(1,(t-1.2)/0.35))':"
+        "alpha='if(lt(t,1.2),0,min(1,(t-1.2)/0.35))'[d2];"
+        "[d2]fade=t=in:st=0:d=0.12,fade=t=out:st=3.70:d=0.30,format=yuv420p[v]"
+    )
+
+    sound_path = os.path.join(TEMP_DIR, f"intro_snd_{int(time.time()*1000)}.wav")
+    write_intro_sound(sound_path, dur)
+    try:
+        cmd = [ffmpeg_bin, "-y",
+               "-loop", "1", "-t", str(dur), "-i", avatar_path,
+               "-i", sound_path,
+               "-filter_complex", fc, "-map", "[v]", "-map", "1:a",
+               *video_enc_args(ffmpeg_bin, "ultrafast", 22, 60),
+               "-c:a", "pcm_s16le", "-ar", "44100",
+               "-t", str(dur), out_path]
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    finally:
+        try:
+            os.remove(sound_path)
+        except Exception:
+            pass
+    if r.returncode != 0:
+        raise RuntimeError("Не собралась вставка ТГК:\n" + r.stderr.strip()[-400:])
+    return out_path
+
+def make_webcam_intro(video_path, rect, start_sec, link, out_path, ffmpeg_bin, dur=4.0):
+    """Интро из кропа вебки: только стример, затемнение снизу и призыв подписаться."""
+    x, y, w, h = [int(v) for v in rect]
+    if w < 40 or h < 40:
+        raise RuntimeError("Слишком маленькая область вебки")
+    font = "C\\:/Windows/Fonts/arialbd.ttf"
+    if not os.path.exists("C:/Windows/Fonts/arialbd.ttf"):
+        font = find_system_font()
+    link = (link or "").replace("'", "").replace(":", r"\:")
+
+    _, _, _, _, total = probe_media(ffmpeg_bin, video_path)
+    start = max(0.0, float(start_sec or 0.0))
+    if total:
+        start = min(start, max(0.0, total - dur - 0.2))
+    frames = max(1, int(dur * 60))
+
+    fc = (
+        f"[0:v]crop={w}:{h}:{x}:{y},"
+        "scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1,fps=60,"
+        "eq=saturation=1.06,"
+        f"zoompan=z='1+0.05*on/{frames}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+        "d=1:s=1920x1080:fps=60,format=rgba[z];"
+        "[z]drawbox=x=0:y=790:w=1920:h=290:color=black@0.55:t=fill[dark];"
+        f"[dark]drawtext=fontfile='{font}':text='ПОДПИШИСЬ':fontcolor=0xFFD400:fontsize=86:"
+        "x=(w-tw)/2:y='850+45*(1-min(1,(t-0.9)/0.35))':"
+        "alpha='if(lt(t,0.9),0,min(1,(t-0.9)/0.35))'[d1];"
+        f"[d1]drawtext=fontfile='{font}':text='{link}':fontcolor=white:fontsize=46:"
+        "x=(w-tw)/2:y='985+30*(1-min(1,(t-1.15)/0.35))':"
         "alpha='if(lt(t,1.15),0,min(1,(t-1.15)/0.35))'[d2];"
         "[d2]fade=t=in:st=0:d=0.12,fade=t=out:st=3.70:d=0.30,format=yuv420p[v]"
     )
 
-    cmd = [ffmpeg_bin, "-y",
-           "-loop", "1", "-t", str(dur), "-i", avatar_path,
-           "-f", "lavfi", "-t", str(dur), "-i", "anullsrc=r=44100:cl=stereo",
-           "-filter_complex", fc, "-map", "[v]", "-map", "1:a",
-           *video_enc_args(ffmpeg_bin, "ultrafast", 22, 60),
-           "-c:a", "pcm_s16le", "-ar", "44100",
-           "-t", str(dur), out_path]
-    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    sound_path = os.path.join(TEMP_DIR, f"intro_snd_{int(time.time()*1000)}.wav")
+    write_intro_sound(sound_path, dur)
+    try:
+        cmd = [ffmpeg_bin, "-y",
+               "-ss", f"{start:.2f}", "-t", str(dur), "-i", video_path,
+               "-i", sound_path,
+               "-filter_complex", fc, "-map", "[v]", "-map", "1:a",
+               *video_enc_args(ffmpeg_bin, "ultrafast", 22, 60),
+               "-c:a", "pcm_s16le", "-ar", "44100",
+               "-t", str(dur), out_path]
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    finally:
+        try:
+            os.remove(sound_path)
+        except Exception:
+            pass
     if r.returncode != 0:
-        raise RuntimeError("Не собралась вставка ТГК:\n" + r.stderr.strip()[-400:])
+        raise RuntimeError("Не собралось интро из вебки:\n" + r.stderr.strip()[-400:])
     return out_path
 
 def probe_media(ffmpeg_bin, path):
@@ -832,9 +987,22 @@ def deepseek_pick_shorts(pool, video_path, short_dur, api_key, count, log=None):
             log(f"[SHORTS] {sc}/10 — {format_time_hms(cands[idx][1])}: {cands[idx][2][:60]}")
     return sorted(cands[idx][0] for idx, _ in ranked)
 
-def generate_cuts_report(report_path, teaser_segs, story_segs, output_video_path):
-    """Создает подробный текстовый отчет со склейками и главами YouTube."""
+def generate_cuts_report(report_path, teaser_segs, story_segs, output_video_path, inserts=None):
+    """Создает подробный текстовый отчет со склейками и главами YouTube.
+    inserts: [(позиция в склейке, длительность)] — вставки в готовый ролик (интро, реклама),
+    они сдвигают всё, что идёт после них."""
     try:
+        inserts = sorted(inserts or [])
+
+        def shift(t):
+            extra = 0.0
+            for pos, dur in inserts:
+                if t >= pos:
+                    extra += dur
+                else:
+                    break
+            return t + extra
+
         all_segs = []
         for s, e in teaser_segs:
             all_segs.append({"type": "⚡ Тизер (YouTube-Хук)", "start": s, "end": e})
@@ -848,13 +1016,17 @@ def generate_cuts_report(report_path, teaser_segs, story_segs, output_video_path
             f.write("=" * 80 + "\n")
             f.write(f"ОТЧЕТ О МОНТАЖЕ: ТАЙМКОДЫ ГОТОВОГО ВИДЕО И МЕСТА СКЛЕЕК\n")
             f.write(f"Итоговый файл: {os.path.basename(output_video_path)}\n")
+            if inserts:
+                for i, (pos, dur) in enumerate(inserts):
+                    before = pos + sum(d for p, d in inserts[:i])
+                    f.write(f"Вставка на {format_time_hms(before)}: +{dur:.1f} сек\n")
             f.write("=" * 80 + "\n\n")
 
             f.write("📋 ГОТОВЫЕ ГЛАВЫ ДЛЯ ОПИСАНИЯ НА YOUTUBE:\n")
             temp_time = 0.0
             for idx, item in enumerate(all_segs):
                 dur = item["end"] - item["start"]
-                f.write(f"{format_time_hms(temp_time)} - {item['type']} #{idx+1}\n")
+                f.write(f"{format_time_hms(shift(temp_time))} - {item['type']} #{idx+1}\n")
                 temp_time += dur
 
             f.write("\n" + "=" * 80 + "\n")
@@ -864,8 +1036,8 @@ def generate_cuts_report(report_path, teaser_segs, story_segs, output_video_path
             for idx, item in enumerate(all_segs):
                 s_orig, e_orig = item["start"], item["end"]
                 seg_dur = e_orig - s_orig
-                out_start = out_time
-                out_end = out_time + seg_dur
+                out_start = shift(out_time)
+                out_end = shift(out_time + seg_dur)
 
                 if prev_src_end is not None and s_orig > prev_src_end:
                     skipped = s_orig - prev_src_end
@@ -1514,6 +1686,47 @@ def make_tg_post(video_path, out_path, api_key, log=None, rows=None, max_chars=2
         log(f"[ТГ] Готово: {os.path.basename(out_path)}")
     return answer
 
+def make_polls(video_path, out_path, api_key, log=None, rows=None, max_chars=20000):
+    """Опросы для Telegram с таймингами: где вставить и с какими вариантами."""
+    if rows is None:
+        rows = transcribe_segments(video_path, log)
+    if not rows:
+        raise RuntimeError("Речь не распознана — опросы не из чего придумать")
+
+    text = "\n".join(f"[{format_time_hms(t)}] {x}" for t, x in rows)
+    if len(text) > max_chars:
+        text = text[:max_chars - 6000] + "\n...(середина пропущена)...\n" + text[-5000:]
+
+    prompt = (
+        "Ты ведёшь Telegram-канал «барбер шоп дахака» с нарезками Dota 2 (стример Daxak).\n"
+        "Придумай 3-5 опросов, которые можно прикрепить к ролику в конкретные моменты.\n"
+        "Опрос должен быть про то, что происходит в этот момент: кто затащит, угадай исход, "
+        "оцени реакцию, что выберет стример. Место выбирай там, где исход ещё непонятен.\n"
+        "Правила: вопрос до 120 символов, вариантов 2-4, каждый до 30 символов, по-русски, "
+        "без эмодзи, без выдуманных фактов.\n"
+        "Формат строго такой, блоки друг от друга пустой строкой:\n"
+        "ММ:СС\n"
+        "Вопрос: ...\n"
+        "Варианты: первый / второй / третий\n\n"
+        f"РАСШИФРОВКА:\n{text}"
+    )
+
+    if log:
+        log("[ОПРОСЫ] Придумываю опросы по ходу ролика...")
+    answer = deepseek_chat(prompt, api_key, max_tokens=900,
+                           system="Ты ведёшь Telegram-канал с нарезками Dota 2. Придумываешь короткие живые опросы.")
+    answer = (answer or "").strip()
+    if not answer:
+        raise RuntimeError("DeepSeek вернул пустой ответ")
+
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("ОПРОСЫ ДЛЯ TELEGRAM\n")
+        f.write(f"Ролик: {os.path.basename(video_path)}\n\n")
+        f.write(answer + "\n")
+    if log:
+        log(f"[ОПРОСЫ] Готово: {os.path.basename(out_path)}")
+    return answer
+
 # ==================== ГРАФИЧЕСКИЙ ИНТЕРФЕЙС ====================
 class UnifiedDotaStudioApp:
     def __init__(self, root):
@@ -1747,12 +1960,24 @@ class UnifiedDotaStudioApp:
             "keep_outro": _get("keep_outro_var", True),
             "keep_kills": _get("keep_kills_var", True),
             "smart_fill": _get("smart_fill_var", False),
+            "teaser_cam": _get("teaser_cam_var", False),
+            "teaser_cam_x": _get("teaser_cam_x", "1520"),
+            "teaser_cam_y": _get("teaser_cam_y", "720"),
+            "teaser_cam_w": _get("teaser_cam_w", "400"),
+            "teaser_cam_h": _get("teaser_cam_h", "300"),
             "smooth_cuts": _get("smooth_cuts_var", True),
             "censor_after_cut": _get("censor_after_cut_var", True),
             "audio_delay": _get("audio_delay_spin", "0"),
             "tg_intro": _get("tg_intro_var", False),
             "tg_avatar": _get("tg_avatar_entry"),
             "tg_link": _get("tg_link_entry"),
+            "intro_mode": _get("intro_mode_var", "logo"),
+            "intro_cam_video": _get("intro_cam_video_entry"),
+            "intro_cam_x": _get("intro_cam_x", "1520"),
+            "intro_cam_y": _get("intro_cam_y", "720"),
+            "intro_cam_w": _get("intro_cam_w", "400"),
+            "intro_cam_h": _get("intro_cam_h", "300"),
+            "intro_cam_time": _get("intro_cam_time_entry", "00:00:30"),
             "ad_cut_on": _get("ad_cut_var", False),
             "ad_cut_file": _get("ad_cut_entry"),
             "ad_cut_time": _get("ad_cut_time_entry", "01:00"),
@@ -1764,6 +1989,9 @@ class UnifiedDotaStudioApp:
             "desc_out": _get("desc_out_entry"),
             "deepseek_key": _get("deepseek_key_entry"),
             "desc_context": _get("desc_context_entry"),
+            "desc_do_yt": _get("desc_do_yt", True),
+            "desc_do_tg": _get("desc_do_tg", True),
+            "desc_do_polls": _get("desc_do_polls", True),
 
             # Реакции
             "react_input": _get("react_input_entry"),
@@ -1895,6 +2123,11 @@ class UnifiedDotaStudioApp:
             if hasattr(self, 'keep_outro_var'): self.keep_outro_var.set(c.get("keep_outro", True))
             if hasattr(self, 'keep_kills_var'): self.keep_kills_var.set(c.get("keep_kills", True))
             if hasattr(self, 'smart_fill_var'): self.smart_fill_var.set(c.get("smart_fill", False))
+            if hasattr(self, 'teaser_cam_var'): self.teaser_cam_var.set(c.get("teaser_cam", False))
+            _set_entry("teaser_cam_x", c.get("teaser_cam_x", "1520"))
+            _set_entry("teaser_cam_y", c.get("teaser_cam_y", "720"))
+            _set_entry("teaser_cam_w", c.get("teaser_cam_w", "400"))
+            _set_entry("teaser_cam_h", c.get("teaser_cam_h", "300"))
             if hasattr(self, 'legacy_cutter_mode_var'): self.legacy_cutter_mode_var.set(c.get("legacy_cutter_mode", True))
             if hasattr(self, 'smooth_cuts_var'): self.smooth_cuts_var.set(c.get("smooth_cuts", True))
             if hasattr(self, 'censor_after_cut_var'): self.censor_after_cut_var.set(c.get("censor_after_cut", True))
@@ -1902,6 +2135,15 @@ class UnifiedDotaStudioApp:
             if hasattr(self, 'tg_intro_var'): self.tg_intro_var.set(c.get("tg_intro", False))
             _set_entry("tg_avatar_entry", c.get("tg_avatar", ""))
             _set_entry("tg_link_entry", c.get("tg_link", "t.me/borodkadaxaka"))
+            if hasattr(self, 'intro_mode_var'):
+                self.intro_mode_var.set(c.get("intro_mode", "logo"))
+                self.toggle_intro_mode()
+            _set_entry("intro_cam_video_entry", c.get("intro_cam_video", ""))
+            _set_entry("intro_cam_x", c.get("intro_cam_x", "1520"))
+            _set_entry("intro_cam_y", c.get("intro_cam_y", "720"))
+            _set_entry("intro_cam_w", c.get("intro_cam_w", "400"))
+            _set_entry("intro_cam_h", c.get("intro_cam_h", "300"))
+            _set_entry("intro_cam_time_entry", c.get("intro_cam_time", "00:00:30"))
             if hasattr(self, 'ad_cut_var'): self.ad_cut_var.set(c.get("ad_cut_on", False))
             _set_entry("ad_cut_entry", c.get("ad_cut_file", ""))
             _set_entry("ad_cut_time_entry", c.get("ad_cut_time", "01:00"))
@@ -1913,6 +2155,9 @@ class UnifiedDotaStudioApp:
             _set_entry("desc_out_entry", c.get("desc_out", ""))
             _set_entry("deepseek_key_entry", c.get("deepseek_key", ""))
             _set_entry("desc_context_entry", c.get("desc_context", ""))
+            if hasattr(self, 'desc_do_yt'): self.desc_do_yt.set(c.get("desc_do_yt", True))
+            if hasattr(self, 'desc_do_tg'): self.desc_do_tg.set(c.get("desc_do_tg", True))
+            if hasattr(self, 'desc_do_polls'): self.desc_do_polls.set(c.get("desc_do_polls", True))
 
             _t = str(c.get("temp_dir", "") or "").strip()
             if _t and os.path.isdir(_t) and hasattr(self, "temp_dir_var"):
@@ -2170,6 +2415,16 @@ class UnifiedDotaStudioApp:
         self.audio_delay_spin.set(0)
         self.audio_delay_spin.pack(side=tk.LEFT, padx=(2, 0))
 
+        tcam_row = ttk.Frame(story_box); tcam_row.pack(fill=tk.X, pady=2)
+        self.teaser_cam_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(tcam_row, text="📷 Хук из вебки (крупный план вместо игры)",
+                        variable=self.teaser_cam_var).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Button(tcam_row, text="🔍 Указать вебку", command=self.open_teaser_cam_selector).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Label(tcam_row, text="X:").pack(side=tk.LEFT); self.teaser_cam_x = ttk.Entry(tcam_row, width=5); self.teaser_cam_x.insert(0, "1520"); self.teaser_cam_x.pack(side=tk.LEFT, padx=2)
+        ttk.Label(tcam_row, text="Y:").pack(side=tk.LEFT); self.teaser_cam_y = ttk.Entry(tcam_row, width=5); self.teaser_cam_y.insert(0, "720"); self.teaser_cam_y.pack(side=tk.LEFT, padx=2)
+        ttk.Label(tcam_row, text="W:").pack(side=tk.LEFT); self.teaser_cam_w = ttk.Entry(tcam_row, width=5); self.teaser_cam_w.insert(0, "400"); self.teaser_cam_w.pack(side=tk.LEFT, padx=2)
+        ttk.Label(tcam_row, text="H:").pack(side=tk.LEFT); self.teaser_cam_h = ttk.Entry(tcam_row, width=5); self.teaser_cam_h.insert(0, "300"); self.teaser_cam_h.pack(side=tk.LEFT, padx=2)
+
         tg_box = ttk.LabelFrame(self.tab_cutter, text=" 7. Вставка-заставка ТГК (4 сек, после хука) ", padding="6")
         tg_box.pack(fill=tk.X, pady=3)
 
@@ -2184,6 +2439,30 @@ class UnifiedDotaStudioApp:
         ttk.Label(tg_row, text="Аватарка (PNG):").pack(side=tk.LEFT)
         self.tg_avatar_entry = ttk.Entry(tg_row, width=48); self.tg_avatar_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
         ttk.Button(tg_row, text="Обзор...", command=self.browse_tg_avatar).pack(side=tk.LEFT)
+
+        tg_mode = ttk.Frame(tg_box); tg_mode.pack(fill=tk.X, pady=(4, 2))
+        ttk.Label(tg_mode, text="Вид:").pack(side=tk.LEFT, padx=(0, 8))
+        self.intro_mode_var = tk.StringVar(value="logo")
+        ttk.Radiobutton(tg_mode, text="Логотип", value="logo", variable=self.intro_mode_var,
+                        command=self.toggle_intro_mode).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Radiobutton(tg_mode, text="Только вебка Дахака", value="cam", variable=self.intro_mode_var,
+                        command=self.toggle_intro_mode).pack(side=tk.LEFT)
+
+        self.intro_cam_frame = ttk.Frame(tg_box)
+        cam_r1 = ttk.Frame(self.intro_cam_frame); cam_r1.pack(fill=tk.X, pady=2)
+        ttk.Label(cam_r1, text="Видео:").pack(side=tk.LEFT)
+        self.intro_cam_video_entry = ttk.Entry(cam_r1, width=40)
+        self.intro_cam_video_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+        ttk.Button(cam_r1, text="Обзор...", command=self.browse_intro_cam_video).pack(side=tk.LEFT)
+
+        cam_r2 = ttk.Frame(self.intro_cam_frame); cam_r2.pack(fill=tk.X, pady=2)
+        ttk.Button(cam_r2, text="🔍 Указать вебку мышкой", command=self.open_intro_cam_selector).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Label(cam_r2, text="X:").pack(side=tk.LEFT); self.intro_cam_x = ttk.Entry(cam_r2, width=5); self.intro_cam_x.insert(0, "1520"); self.intro_cam_x.pack(side=tk.LEFT, padx=2)
+        ttk.Label(cam_r2, text="Y:").pack(side=tk.LEFT); self.intro_cam_y = ttk.Entry(cam_r2, width=5); self.intro_cam_y.insert(0, "720"); self.intro_cam_y.pack(side=tk.LEFT, padx=2)
+        ttk.Label(cam_r2, text="W:").pack(side=tk.LEFT); self.intro_cam_w = ttk.Entry(cam_r2, width=5); self.intro_cam_w.insert(0, "400"); self.intro_cam_w.pack(side=tk.LEFT, padx=2)
+        ttk.Label(cam_r2, text="H:").pack(side=tk.LEFT); self.intro_cam_h = ttk.Entry(cam_r2, width=5); self.intro_cam_h.insert(0, "300"); self.intro_cam_h.pack(side=tk.LEFT, padx=2)
+        ttk.Label(cam_r2, text="С секунды:").pack(side=tk.LEFT, padx=(10, 0))
+        self.intro_cam_time_entry = ttk.Entry(cam_r2, width=8); self.intro_cam_time_entry.insert(0, "00:00:30"); self.intro_cam_time_entry.pack(side=tk.LEFT, padx=4)
 
         adv_box = ttk.LabelFrame(self.tab_cutter, text=" 8. Реклама в готовый ролик (только если тишина) ", padding="6")
         adv_box.pack(fill=tk.X, pady=3)
@@ -2211,6 +2490,32 @@ class UnifiedDotaStudioApp:
             self.cut_output_entry.delete(0, tk.END); self.cut_output_entry.insert(0, os.path.normpath(os.path.join(d, f"{name}_FINAL_SERIES.mp4")))
             self.save_settings()
 
+    def open_teaser_cam_selector(self):
+        video_p = self.cut_input_entry.get().strip()
+        if not video_p or not os.path.exists(video_p):
+            messagebox.showerror("Ошибка", "Сначала выберите исходный VOD!"); return
+        if not CV2_AVAILABLE:
+            messagebox.showerror("Ошибка", "cv2 не установлен!"); return
+        cap = cv2.VideoCapture(video_p)
+        total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(total_f * 0.35))
+        ret, frame = cap.read()
+        cap.release()
+        if not ret or frame is None:
+            messagebox.showerror("Ошибка", "Не удалось прочитать кадр!"); return
+        win = "Выделите ВЕБКУ для хука и нажмите ENTER"
+        cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(win, 1280, 720)
+        ux, uy, uw, uh = cv2.selectROI(win, frame, fromCenter=False, showCrosshair=True)
+        cv2.destroyAllWindows()
+        if uw > 40 and uh > 40:
+            for entry, val in ((self.teaser_cam_x, ux), (self.teaser_cam_y, uy),
+                               (self.teaser_cam_w, uw), (self.teaser_cam_h, uh)):
+                entry.delete(0, tk.END)
+                entry.insert(0, str(val))
+            self.teaser_cam_var.set(True)
+            self.save_settings()
+
     def browse_cut_chat_vid(self):
         fn = filedialog.askopenfilename(title="Выберите видео чата", filetypes=[("Видео", "*.mp4 *.mov *.mkv *.webm"), ("Все", "*.*")])
         if fn:
@@ -2230,13 +2535,73 @@ class UnifiedDotaStudioApp:
             self.tg_intro_var.set(True)
             self.save_settings()
 
-    def preview_tg_intro(self):
+    def toggle_intro_mode(self):
+        if not hasattr(self, "intro_cam_frame"):
+            return
+        if self.intro_mode_var.get() == "cam":
+            self.intro_cam_frame.pack(fill=tk.X, pady=2)
+        else:
+            self.intro_cam_frame.pack_forget()
+
+    def browse_intro_cam_video(self):
+        fn = filedialog.askopenfilename(title="Видео, из которого берём вебку",
+                                        filetypes=[("Видео", "*.mp4 *.mkv *.mov *.avi"), ("Все", "*.*")])
+        if fn:
+            self.intro_cam_video_entry.delete(0, tk.END)
+            self.intro_cam_video_entry.insert(0, os.path.normpath(fn))
+            self.save_settings()
+
+    def open_intro_cam_selector(self):
+        video_p = self.intro_cam_video_entry.get().strip()
+        if not video_p or not os.path.exists(video_p):
+            messagebox.showerror("Ошибка", "Сначала выберите видео!"); return
+        if not CV2_AVAILABLE:
+            messagebox.showerror("Ошибка", "cv2 не установлен!"); return
+
+        cap = cv2.VideoCapture(video_p)
+        total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(total_f * 0.35))
+        ret, frame = cap.read()
+        cap.release()
+        if not ret or frame is None:
+            messagebox.showerror("Ошибка", "Не удалось прочитать кадр!"); return
+
+        win = "Выделите ВЕБКУ мышкой и нажмите ENTER"
+        cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(win, 1280, 720)
+        ux, uy, uw, uh = cv2.selectROI(win, frame, fromCenter=False, showCrosshair=True)
+        cv2.destroyAllWindows()
+        if uw > 40 and uh > 40:
+            for entry, val in ((self.intro_cam_x, ux), (self.intro_cam_y, uy),
+                               (self.intro_cam_w, uw), (self.intro_cam_h, uh)):
+                entry.delete(0, tk.END)
+                entry.insert(0, str(val))
+            self.save_settings()
+
+    def _build_intro(self, out_path):
+        """Собирает интро в выбранном виде: логотип или кроп вебки."""
+        mode = self.intro_mode_var.get() if hasattr(self, "intro_mode_var") else "logo"
+        link = self.tg_link_entry.get().strip()
+        if mode == "cam":
+            src = self.intro_cam_video_entry.get().strip()
+            if not src or not os.path.exists(src):
+                raise RuntimeError("Выберите видео, из которого брать вебку")
+            try:
+                rect = (int(self.intro_cam_x.get()), int(self.intro_cam_y.get()),
+                        int(self.intro_cam_w.get()), int(self.intro_cam_h.get()))
+            except Exception:
+                raise RuntimeError("Координаты вебки должны быть числами")
+            start = parse_time_str(self.intro_cam_time_entry.get()) or 0.0
+            return make_webcam_intro(src, rect, start, link, out_path, self.ffmpeg_bin)
         av = self.tg_avatar_entry.get().strip()
         if not av or not os.path.exists(av):
-            messagebox.showerror("Ошибка", "Сначала выберите аватарку PNG!"); return
+            raise RuntimeError("Выберите аватарку PNG")
+        return make_tg_intro(av, link, out_path, self.ffmpeg_bin)
+
+    def preview_tg_intro(self):
         out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tg_intro_preview.mp4")
         try:
-            make_tg_intro(av, self.tg_link_entry.get().strip(), out, self.ffmpeg_bin)
+            self._build_intro(out)
             self.log(f"[ТГК] Превью собрано: {out}")
             os.startfile(out)
         except Exception as e:
@@ -2260,9 +2625,14 @@ class UnifiedDotaStudioApp:
             messagebox.showerror("Ошибка", "ru_curse_words.txt не найден!"); return
 
         if self.tg_intro_var.get():
-            tg_av = self.tg_avatar_entry.get().strip()
-            if not tg_av or not os.path.exists(tg_av):
-                messagebox.showerror("Ошибка", "Выберите аватарку для вставки ТГК!"); return
+            if getattr(self, "intro_mode_var", None) is not None and self.intro_mode_var.get() == "cam":
+                v = self.intro_cam_video_entry.get().strip()
+                if not v or not os.path.exists(v):
+                    messagebox.showerror("Ошибка", "Выберите видео для интро из вебки!"); return
+            else:
+                tg_av = self.tg_avatar_entry.get().strip()
+                if not tg_av or not os.path.exists(tg_av):
+                    messagebox.showerror("Ошибка", "Выберите аватарку для вставки ТГК!"); return
 
         if getattr(self, "ad_cut_var", None) is not None and self.ad_cut_var.get():
             adf = self.ad_cut_entry.get().strip()
@@ -2407,20 +2777,6 @@ class UnifiedDotaStudioApp:
                 cv_kill_segments = []
                 if do_keep_kills:
                     cv_kill_segments = detect_dota_kills(video_path, m_start + intro_len, m_end_c - outro_len, self.log)
-                    if cv_kill_segments:
-                        # не обрываем кусок на полуслове: если стример говорит — тянем до конца фразы + 3 с
-                        windows = [(max(m_start, s - 6.0), min(m_end_c, e + 30.0)) for s, e in cv_kill_segments]
-                        phrases = transcribe_speech_intervals(video_path, windows, self.log)
-                        if phrases:
-                            extended = extend_cuts_to_speech(cv_kill_segments, phrases, m_end_c)
-                            grown = sum(1 for a, b in zip(cv_kill_segments, extended) if b[1] > a[1] + 0.01)
-                            cv_kill_segments = []
-                            for s, e in extended:
-                                if cv_kill_segments and s <= cv_kill_segments[-1][1] + 2.0:
-                                    cv_kill_segments[-1][1] = max(cv_kill_segments[-1][1], e)
-                                else:
-                                    cv_kill_segments.append([s, e])
-                            self.log(f"[РЕЧЬ] Дотянуто до конца фразы: {grown} из {len(extended)} кусков.")
                     for k_seg in cv_kill_segments:
                         k_s = k_seg[0]
                         k_e = k_seg[1] if is_legacy_mode else min(k_seg[1], k_s + 90.0)
@@ -2518,8 +2874,35 @@ class UnifiedDotaStudioApp:
                 selected_for_map.sort(key=lambda x: x[0])
                 all_story_segments.extend(selected_for_map)
 
+            # Границы по речи: не начинать и не обрывать фразу на середине.
+            # Тизер тоже правим, но мягче — он короткий и должен остаться коротким.
+            if (all_story_segments or teaser_segments) and WHISPER_AVAILABLE:
+                all_for_speech = teaser_segments + all_story_segments
+                windows = [(max(0.0, s - 8.0), min(total_video_dur, e + 14.0)) for s, e in all_for_speech]
+                self.log(f"[РЕЧЬ] Проверяю границы {len(all_for_speech)} кусков...")
+                phrases = transcribe_speech_intervals(video_path, windows, self.log)
+                if phrases:
+                    moved = 0
+                    if teaser_segments:
+                        fixed_t = adjust_cuts_to_speech(teaser_segments, phrases, total_video_dur,
+                                                        tail=1.0, max_back=2.5, max_fwd=6.0)
+                        moved += sum(1 for (a, b), (c, d) in zip(teaser_segments, fixed_t)
+                                     if abs(c - a) > 0.05 or abs(d - b) > 0.05)
+                        teaser_segments = fixed_t
+                    fixed = adjust_cuts_to_speech(all_story_segments, phrases, total_video_dur)
+                    for (os_, oe), (ns, ne) in zip(all_story_segments, fixed):
+                        if abs(ns - os_) > 0.05 or abs(ne - oe) > 0.05:
+                            moved += 1
+                    all_story_segments = []
+                    for s, e in fixed:
+                        if all_story_segments and s <= all_story_segments[-1][1] + 1.0:
+                            all_story_segments[-1][1] = max(all_story_segments[-1][1], e)
+                        else:
+                            all_story_segments.append([s, e])
+                    self.log(f"[РЕЧЬ] Поправлено кусков: {moved}, после склейки: {len(all_story_segments)}.")
+
             # Финальная проверка
-            teaser_total_s = len(teaser_segments) * 4.0
+            teaser_total_s = sum(e - s for s, e in teaser_segments)
             if not is_legacy_mode:
                 allowed_story_s = max(60.0, total_target_sec - teaser_total_s)
                 final_story_capped = []
@@ -2564,22 +2947,43 @@ class UnifiedDotaStudioApp:
             if do_chat: os.makedirs(temp_chat_clips_dir, exist_ok=True)
 
             tg_avatar = self.tg_avatar_entry.get().strip()
-            do_tg_intro = self.tg_intro_var.get() and os.path.exists(tg_avatar)
+            do_tg_intro = bool(self.tg_intro_var.get())
             if do_tg_intro:
                 self.log("[ТГК] Собираю вставку-заставку 4 с...")
-                make_tg_intro(tg_avatar, self.tg_link_entry.get().strip(),
-                              os.path.join(temp_clips_dir, "tg_intro.mkv"), self.ffmpeg_bin)
+                try:
+                    self._build_intro(os.path.join(temp_clips_dir, "tg_intro.mkv"))
+                except Exception as e:
+                    self.log(f"[ТГК] Заставка не собралась, пропускаю: {e}")
+                    do_tg_intro = False
 
             clip_names = []
             chat_clip_names = []
 
             self.log("Покадрово точная нарезка (Frame-Accurate) с плавными переходами...")
 
+            vid_w, vid_h, _, _, _ = probe_media(self.ffmpeg_bin, video_path)
+            vid_w, vid_h = vid_w or 1920, vid_h or 1080
+            teaser_cam_vf = ""
+            if getattr(self, "teaser_cam_var", None) is not None and self.teaser_cam_var.get():
+                try:
+                    tx, ty = int(self.teaser_cam_x.get()), int(self.teaser_cam_y.get())
+                    tw_, th_ = int(self.teaser_cam_w.get()), int(self.teaser_cam_h.get())
+                    if tw_ > 40 and th_ > 40:
+                        teaser_cam_vf = (f"crop={tw_}:{th_}:{tx}:{ty},"
+                                         f"scale={vid_w}:{vid_h}:force_original_aspect_ratio=increase,"
+                                         f"crop={vid_w}:{vid_h},setsar=1,")
+                        self.log(f"[ХУК] Крупный план вебки: {tw_}x{th_} в {tx},{ty}")
+                except Exception as e:
+                    self.log(f"[ХУК] Неверные координаты вебки: {e}")
+
             for tidx, (ts, te) in enumerate(teaser_segments + all_story_segments):
                 fn = f"cut_{tidx:04d}.mkv"
                 dur = te - ts
 
-                base_vf = "setpts=PTS-STARTPTS"
+                cam_prefix = ""
+                if teaser_cam_vf and tidx < len(teaser_segments):
+                    cam_prefix = teaser_cam_vf
+                base_vf = cam_prefix + "setpts=PTS-STARTPTS"
                 base_af = "asetpts=PTS-STARTPTS,aresample=44100:first_pts=0"
 
                 # Плавное микро-затухание по краям каждого отрезка
@@ -2776,7 +3180,14 @@ class UnifiedDotaStudioApp:
 
             # Генерация текстового файла с таймкодами и склейками
             report_file = os.path.splitext(output_path)[0] + "_таймкоды_и_склейки.txt"
-            saved_report = generate_cuts_report(report_file, teaser_segments, all_story_segments, output_path)
+            inserts = []
+            if do_tg_intro:
+                inserts.append((teaser_total_s, 4.0))
+            if ad_cut_at_out is not None:
+                ad_pos0 = ad_cut_at_out - (4.0 if (do_tg_intro and ad_cut_at_out >= teaser_total_s + 4.0) else 0.0)
+                inserts.append((max(0.0, ad_pos0), ad_cut_dur or 0.0))
+            saved_report = generate_cuts_report(report_file, teaser_segments, all_story_segments,
+                                                output_path, inserts=inserts)
             if saved_report:
                 self.log(f"[ОТЧЕТ] Текстовый файл со склейками сохранен: {os.path.basename(saved_report)}")
 
@@ -3831,11 +4242,14 @@ class UnifiedDotaStudioApp:
         ttk.Label(k_box, text="Ключ берётся из поля или из переменной DEEPSEEK_API_KEY. Хранится в studio_config.json локально.",
                   font=("Arial", 8, "italic"), foreground="#00aa00").pack(anchor=tk.W, pady=(4, 0))
 
-        m_box = ttk.LabelFrame(self.tab_desc, text=" 3. Что сгенерировать ", padding="8"); m_box.pack(fill=tk.X, pady=4)
-        self.desc_mode_var = tk.StringVar(value="both")
-        ttk.Radiobutton(m_box, text="Описание для YouTube", value="yt", variable=self.desc_mode_var).pack(side=tk.LEFT, padx=(0, 18))
-        ttk.Radiobutton(m_box, text="Пост в Telegram", value="tg", variable=self.desc_mode_var).pack(side=tk.LEFT, padx=(0, 18))
-        ttk.Radiobutton(m_box, text="Оба (расшифровка считается один раз)", value="both", variable=self.desc_mode_var).pack(side=tk.LEFT)
+        m_box = ttk.LabelFrame(self.tab_desc, text=" 3. Что сгенерировать (расшифровка одна на всё) ", padding="8"); m_box.pack(fill=tk.X, pady=4)
+        m_row = ttk.Frame(m_box); m_row.pack(fill=tk.X)
+        self.desc_do_yt = tk.BooleanVar(value=True)
+        self.desc_do_tg = tk.BooleanVar(value=True)
+        self.desc_do_polls = tk.BooleanVar(value=True)
+        ttk.Checkbutton(m_row, text="Описание для YouTube", variable=self.desc_do_yt).pack(side=tk.LEFT, padx=(0, 18))
+        ttk.Checkbutton(m_row, text="Пост в Telegram", variable=self.desc_do_tg).pack(side=tk.LEFT, padx=(0, 18))
+        ttk.Checkbutton(m_row, text="Опросы с таймингами", variable=self.desc_do_polls).pack(side=tk.LEFT)
 
         c_row = ttk.Frame(m_box); c_row.pack(fill=tk.X, pady=(6, 0))
         ttk.Label(c_row, text="Свои факты (необязательно):").pack(side=tk.LEFT)
@@ -3866,9 +4280,15 @@ class UnifiedDotaStudioApp:
         self.save_settings()
         vid = self.desc_video_entry.get().strip()
         out = self.desc_out_entry.get().strip()
-        mode = getattr(self, "desc_mode_var", None).get() if hasattr(self, "desc_mode_var") else "both"
-        if not vid or not os.path.exists(vid): messagebox.showerror("Ошибка", "Выберите готовый ролик!"); return
-        if mode in ("yt", "both") and not out:
+        do_yt = self.desc_do_yt.get()
+        do_tg = self.desc_do_tg.get()
+        do_polls = self.desc_do_polls.get()
+
+        if not vid or not os.path.exists(vid):
+            messagebox.showerror("Ошибка", "Выберите готовый ролик!"); return
+        if not (do_yt or do_tg or do_polls):
+            messagebox.showerror("Ошибка", "Отметь хотя бы один пункт — что генерировать"); return
+        if do_yt and not out:
             messagebox.showerror("Ошибка", "Укажите куда сохранить описание!"); return
         if not WHISPER_AVAILABLE:
             messagebox.showerror("Ошибка", "faster-whisper не установлен — расшифровать нечем"); return
@@ -3878,40 +4298,48 @@ class UnifiedDotaStudioApp:
 
         if out:
             out_dir = os.path.dirname(os.path.abspath(out))
-            if out_dir: os.makedirs(out_dir, exist_ok=True)
-        tg_out = os.path.splitext(os.path.abspath(vid))[0] + "_тг.txt"
+            if out_dir:
+                os.makedirs(out_dir, exist_ok=True)
+        base = os.path.splitext(os.path.abspath(vid))[0]
+        tg_out = base + "_тг.txt"
+        polls_out = base + "_опросы.txt"
+        context = self.desc_context_entry.get().strip() if hasattr(self, "desc_context_entry") else ""
 
         self.set_busy(True)
+
+        def show(answer):
+            self.log("=" * 60)
+            for line in (answer or "").splitlines():
+                self.log(line)
+            self.log("=" * 60)
+
         def worker():
             try:
                 rows = transcribe_segments(vid, self.log)
                 made = []
-                if mode in ("yt", "both"):
-                    answer = make_description(vid, out, key, self.log, rows=rows)
-                    self.log("=" * 60)
-                    for line in answer.splitlines():
-                        self.log(line)
-                    self.log("=" * 60)
+                if do_yt:
+                    show(make_description(vid, out, key, self.log, rows=rows))
                     made.append(out)
-                if mode in ("tg", "both"):
-                    answer = make_tg_post(vid, tg_out, key, self.log, rows=rows,
-                                          context=self.desc_context_entry.get().strip() if hasattr(self, "desc_context_entry") else "")
-                    self.log("=" * 60)
-                    for line in answer.splitlines():
-                        self.log(line)
-                    self.log("=" * 60)
+                if do_tg:
+                    show(make_tg_post(vid, tg_out, key, self.log, rows=rows, context=context))
                     made.append(tg_out)
+                if do_polls:
+                    show(make_polls(vid, polls_out, key, self.log, rows=rows))
+                    made.append(polls_out)
 
                 files = "\n".join(made)
                 self.root.after(0, lambda: messagebox.showinfo("Готово!", f"Сохранено:\n{files}"))
                 for p in made:
-                    try: os.startfile(p)
-                    except Exception: pass
+                    try:
+                        os.startfile(p)
+                    except Exception:
+                        pass
             except Exception as e:
                 self.log(f"[ОШИБКА] {e}")
                 self.root.after(0, lambda msg=str(e): messagebox.showerror("Ошибка", msg))
             finally:
                 self.root.after(0, self.set_busy, False)
+
         threading.Thread(target=worker, daemon=True).start()
 
     # ---------------- УМНЫЙ ЦЕНЗОР WHISPER ----------------
