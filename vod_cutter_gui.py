@@ -503,36 +503,34 @@ def transcribe_speech_intervals(video_path, windows, logger=None):
 
     ff = find_ffmpeg()
     tmp_wav = os.path.join(TEMP_DIR, f"speech_{int(time.time()*1000)}.wav")
-    has_cuda = False
-    try:
-        import torch
-        has_cuda = torch.cuda.is_available()
-    except Exception:
-        pass
-
-    model = None
     phrases = []
     try:
         for i, (w0, w1) in enumerate(windows):
-            subprocess.run([ff, "-y", "-ss", f"{w0:.2f}", "-to", f"{w1:.2f}", "-i", video_path,
-                            "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", tmp_wav],
-                           capture_output=True)
-            if not os.path.exists(tmp_wav):
-                continue
-            if model is None:
-                model = WhisperModel("base", device="cuda" if has_cuda else "cpu",
-                                     compute_type="float16" if has_cuda else "int8", cpu_threads=4)
-            segments, _ = model.transcribe(tmp_wav, language="ru", word_timestamps=True,
-                                           vad_filter=True, beam_size=1)
-            for seg in segments:
-                for w in (seg.words or []):
-                    a, b = w0 + w.start, w0 + w.end
-                    if phrases and a - phrases[-1][1] < 1.0:
-                        phrases[-1][1] = max(phrases[-1][1], b)
-                    else:
-                        phrases.append([a, b])
-            if os.path.exists(tmp_wav):
-                os.remove(tmp_wav)
+            key = _cache_key(video_path, f"words|{float(w0):.2f}|{float(w1):.2f}")
+            cached = _cache_load(key)
+            if cached and "words" in cached:
+                words = cached["words"]
+            else:
+                subprocess.run([ff, "-y", "-ss", f"{w0:.2f}", "-to", f"{w1:.2f}", "-i", video_path,
+                                "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", tmp_wav],
+                               capture_output=True)
+                if not os.path.exists(tmp_wav):
+                    continue
+                segments, _ = get_whisper_model().transcribe(tmp_wav, language="ru", word_timestamps=True,
+                                                             vad_filter=True, beam_size=1)
+                words = []
+                for seg in segments:
+                    for w in (seg.words or []):
+                        words.append([w0 + w.start, w0 + w.end])
+                _cache_save(key, {"words": words})
+                if os.path.exists(tmp_wav):
+                    os.remove(tmp_wav)
+
+            for a, b in words:
+                if phrases and a - phrases[-1][1] < 1.0:
+                    phrases[-1][1] = max(phrases[-1][1], b)
+                else:
+                    phrases.append([a, b])
             if logger and (i + 1) % 10 == 0:
                 logger(f"[РЕЧЬ] Проверено склеек: {i+1}/{len(windows)}")
     except Exception as e:
@@ -545,7 +543,7 @@ def transcribe_speech_intervals(video_path, windows, logger=None):
 
     return [tuple(p) for p in phrases]
 
-def adjust_cuts_to_speech(segments, phrases, limit, tail=3.0, lead=0.4, max_back=12.0, max_fwd=20.0):
+def adjust_cuts_to_speech(segments, phrases, limit, tail=3.0, lead=0.4, max_back=15.0, max_fwd=45.0):
     """Двигает границы кусков так, чтобы не рвать речь:
     начало — к началу фразы (не дальше max_back), конец — до конца фразы + tail (не дальше max_fwd)."""
     result = []
@@ -1471,21 +1469,42 @@ def read_chapters(video_path):
     """Ищет рядом с видео файл таймкодов от монтажа/сборника и достаёт главы [(секунды, название)]."""
     base = os.path.splitext(os.path.abspath(video_path))[0]
     d, name = os.path.split(base)
+
+    # видео могло быть получено из готового ролика: _WITH_AD, _MUTED, _OVERLAY и т.п.
+    stems = [name.lower()]
+    cur = name.lower()
+    for _ in range(4):
+        trimmed = False
+        for suf in ("_with_ad", "_muted", "_overlay", "_final_series", "_shorts", "_with_ad_"):
+            if cur.endswith(suf) and len(cur) > len(suf):
+                cur = cur[: -len(suf)]
+                if cur not in stems:
+                    stems.append(cur)
+                trimmed = True
+                break
+        if not trimmed:
+            break
+
     candidates = []
     try:
         for f in os.listdir(d or "."):
             low = f.lower()
-            if low.startswith(name.lower()) and low.endswith(".txt") and ("таймкод" in low or "глав" in low):
-                candidates.append(os.path.join(d, f))
+            if not low.endswith(".txt") or ("таймкод" not in low and "глав" not in low):
+                continue
+            for rank, stem in enumerate(stems):
+                if low.startswith(stem):
+                    candidates.append((rank, os.path.join(d, f)))
+                    break
     except Exception:
         return []
     if not candidates:
         return []
+    candidates.sort()
 
     chapters = []
     in_block = False
     try:
-        with open(sorted(candidates)[0], encoding="utf-8", errors="replace") as f:
+        with open(candidates[0][1], encoding="utf-8", errors="replace") as f:
             for line in f:
                 s = line.rstrip("\n")
                 if "ГОТОВЫЕ ГЛАВЫ" in s:
@@ -1506,6 +1525,26 @@ def read_chapters(video_path):
     except Exception:
         return []
     return chapters
+
+def shift_chapters_file(src_video, out_video, at_sec, dur, log=None):
+    """После вставки рекламы пишет такой же файл глав для нового ролика, со сдвигом."""
+    chapters = read_chapters(src_video)
+    if not chapters or not dur:
+        return None
+    out_txt = os.path.splitext(os.path.abspath(out_video))[0] + "_таймкоды.txt"
+    try:
+        with open(out_txt, "w", encoding="utf-8") as f:
+            f.write("ГОТОВЫЕ ГЛАВЫ ДЛЯ ОПИСАНИЯ НА YOUTUBE:\n")
+            for t, title in chapters:
+                shifted = t + dur if t >= at_sec else t
+                f.write(f"{format_time_hms(shifted)} - {title}\n")
+        if log:
+            log(f"[РЕКЛАМА] Главы пересчитаны: {os.path.basename(out_txt)}")
+        return out_txt
+    except Exception as e:
+        if log:
+            log(f"[РЕКЛАМА] Не удалось записать главы: {e}")
+        return None
 
 def _fix_chapters(answer, chapters):
     """Ставит в главы реальные таймкоды, оставляя названия от модели."""
@@ -1725,6 +1764,54 @@ def make_polls(video_path, out_path, api_key, log=None, rows=None, max_chars=200
         f.write(answer + "\n")
     if log:
         log(f"[ОПРОСЫ] Готово: {os.path.basename(out_path)}")
+    return answer
+
+def make_thumb_prompt(video_path, out_path, api_key, log=None, rows=None, context="", max_chars=16000):
+    """Подробный промпт для генерации превью (обложки) по событиям ролика."""
+    if rows is None:
+        rows = transcribe_segments(video_path, log)
+    if not rows:
+        raise RuntimeError("Речь не распознана — превью не из чего придумать")
+
+    text = "\n".join(f"[{format_time_hms(t)}] {x}" for t, x in rows)
+    if len(text) > max_chars:
+        text = text[:max_chars - 5000] + "\n...(середина пропущена)...\n" + text[-4000:]
+
+    prompt = (
+        "Ниже расшифровка ролика с нарезками Dota 2 (стример Daxak, канал «Бородка Дахака»).\n"
+        "Придумай обложку для YouTube — 16:9, 1280x720.\n"
+        "Опирайся только на реальные события из расшифровки: какая игра, какой герой, что случилось, "
+        "какая была реакция. Ничего не выдумывай.\n\n"
+        "Дай три части:\n"
+        "1. НАДПИСЬ — 2-4 слова по-русски, крупно, читаемо с телефона, по сути ролика.\n"
+        "2. ИДЕЯ — 1-2 предложения по-русски: что в кадре и почему на это кликнут.\n"
+        "3. PROMPT — подробный промпт на английском для генератора картинок, одним абзацем без markdown: "
+        "композиция 16:9, кто в кадре и с какой эмоцией, крупный план лица стримера, "
+        "игровые элементы (герой, предмет, цифры счёта), фон, свет, цвета, стиль обложки, "
+        "место под текст и сам текст. 90-150 слов.\n\n"
+        "Формат ответа строго такой, без пояснений:\n"
+        "НАДПИСЬ: ...\n"
+        "ИДЕЯ: ...\n"
+        "PROMPT: ...\n\n"
+        f"РАСШИФРОВКА:\n{text}"
+    )
+    if (context or "").strip():
+        prompt += ("\n\nФАКТЫ ОТ АВТОРА (используй как данность):\n" + context.strip())
+
+    if log:
+        log("[ПРЕВЬЮ] Придумываю промпт для обложки...")
+    answer = deepseek_chat(prompt, api_key, max_tokens=900,
+                           system="Ты дизайнер YouTube-обложек для канала с нарезками Dota 2.")
+    answer = (answer or "").strip()
+    if not answer:
+        raise RuntimeError("DeepSeek вернул пустой ответ")
+
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("ПРОМПТ ДЛЯ ПРЕВЬЮ\n")
+        f.write(f"Ролик: {os.path.basename(video_path)}\n\n")
+        f.write(answer + "\n")
+    if log:
+        log(f"[ПРЕВЬЮ] Готово: {os.path.basename(out_path)}")
     return answer
 
 # ==================== ГРАФИЧЕСКИЙ ИНТЕРФЕЙС ====================
@@ -1992,6 +2079,7 @@ class UnifiedDotaStudioApp:
             "desc_do_yt": _get("desc_do_yt", True),
             "desc_do_tg": _get("desc_do_tg", True),
             "desc_do_polls": _get("desc_do_polls", True),
+            "desc_do_thumb": _get("desc_do_thumb", True),
 
             # Реакции
             "react_input": _get("react_input_entry"),
@@ -2158,6 +2246,7 @@ class UnifiedDotaStudioApp:
             if hasattr(self, 'desc_do_yt'): self.desc_do_yt.set(c.get("desc_do_yt", True))
             if hasattr(self, 'desc_do_tg'): self.desc_do_tg.set(c.get("desc_do_tg", True))
             if hasattr(self, 'desc_do_polls'): self.desc_do_polls.set(c.get("desc_do_polls", True))
+            if hasattr(self, 'desc_do_thumb'): self.desc_do_thumb.set(c.get("desc_do_thumb", True))
 
             _t = str(c.get("temp_dir", "") or "").strip()
             if _t and os.path.isdir(_t) and hasattr(self, "temp_dir_var"):
@@ -2876,16 +2965,17 @@ class UnifiedDotaStudioApp:
 
             # Границы по речи: не начинать и не обрывать фразу на середине.
             # Тизер тоже правим, но мягче — он короткий и должен остаться коротким.
+            phrases = []
             if (all_story_segments or teaser_segments) and WHISPER_AVAILABLE:
                 all_for_speech = teaser_segments + all_story_segments
-                windows = [(max(0.0, s - 8.0), min(total_video_dur, e + 14.0)) for s, e in all_for_speech]
+                windows = [(max(0.0, s - 20.0), min(total_video_dur, e + 45.0)) for s, e in all_for_speech]
                 self.log(f"[РЕЧЬ] Проверяю границы {len(all_for_speech)} кусков...")
                 phrases = transcribe_speech_intervals(video_path, windows, self.log)
                 if phrases:
                     moved = 0
                     if teaser_segments:
                         fixed_t = adjust_cuts_to_speech(teaser_segments, phrases, total_video_dur,
-                                                        tail=1.0, max_back=2.5, max_fwd=6.0)
+                                                        tail=1.0, max_back=2.5, max_fwd=8.0)
                         moved += sum(1 for (a, b), (c, d) in zip(teaser_segments, fixed_t)
                                      if abs(c - a) > 0.05 or abs(d - b) > 0.05)
                         teaser_segments = fixed_t
@@ -2915,7 +3005,14 @@ class UnifiedDotaStudioApp:
                     else:
                         rem = allowed_story_s - acc_sec
                         if rem > 12.0:
-                            final_story_capped.append([seg[0], seg[0] + rem])
+                            end = seg[0] + rem
+                            # не рвать фразу на полуслове: отступаем к её началу
+                            for a_fr, b_fr in phrases:
+                                if a_fr < end < b_fr:
+                                    end = max(seg[0] + 5.0, a_fr - 0.4)
+                                    break
+                            if end - seg[0] > 5.0:
+                                final_story_capped.append([seg[0], end])
                         break
                 all_story_segments = final_story_capped
 
@@ -4210,6 +4307,8 @@ class UnifiedDotaStudioApp:
             try:
                 self.log(f"[РЕКЛАМА] Вставка на {format_time_hms(at)}...")
                 insert_ad_at(src, ad, at, out, self.ffmpeg_bin, log_callback=self.log)
+                ad_dur = probe_media(self.ffmpeg_bin, ad)[4] or 0.0
+                shift_chapters_file(src, out, at, ad_dur, self.log)
                 self.log(f"[РЕКЛАМА] Готово: {out}")
                 self.root.after(0, lambda: messagebox.showinfo("Готово!", f"Реклама вставлена:\n{out}"))
             except Exception as e:
@@ -4250,6 +4349,8 @@ class UnifiedDotaStudioApp:
         ttk.Checkbutton(m_row, text="Описание для YouTube", variable=self.desc_do_yt).pack(side=tk.LEFT, padx=(0, 18))
         ttk.Checkbutton(m_row, text="Пост в Telegram", variable=self.desc_do_tg).pack(side=tk.LEFT, padx=(0, 18))
         ttk.Checkbutton(m_row, text="Опросы с таймингами", variable=self.desc_do_polls).pack(side=tk.LEFT)
+        self.desc_do_thumb = tk.BooleanVar(value=True)
+        ttk.Checkbutton(m_row, text="Промпт для превью", variable=self.desc_do_thumb).pack(side=tk.LEFT, padx=(18, 0))
 
         c_row = ttk.Frame(m_box); c_row.pack(fill=tk.X, pady=(6, 0))
         ttk.Label(c_row, text="Свои факты (необязательно):").pack(side=tk.LEFT)
@@ -4283,10 +4384,11 @@ class UnifiedDotaStudioApp:
         do_yt = self.desc_do_yt.get()
         do_tg = self.desc_do_tg.get()
         do_polls = self.desc_do_polls.get()
+        do_thumb = self.desc_do_thumb.get() if hasattr(self, "desc_do_thumb") else False
 
         if not vid or not os.path.exists(vid):
             messagebox.showerror("Ошибка", "Выберите готовый ролик!"); return
-        if not (do_yt or do_tg or do_polls):
+        if not (do_yt or do_tg or do_polls or do_thumb):
             messagebox.showerror("Ошибка", "Отметь хотя бы один пункт — что генерировать"); return
         if do_yt and not out:
             messagebox.showerror("Ошибка", "Укажите куда сохранить описание!"); return
@@ -4303,6 +4405,7 @@ class UnifiedDotaStudioApp:
         base = os.path.splitext(os.path.abspath(vid))[0]
         tg_out = base + "_тг.txt"
         polls_out = base + "_опросы.txt"
+        thumb_out = base + "_превью.txt"
         context = self.desc_context_entry.get().strip() if hasattr(self, "desc_context_entry") else ""
 
         self.set_busy(True)
@@ -4326,6 +4429,9 @@ class UnifiedDotaStudioApp:
                 if do_polls:
                     show(make_polls(vid, polls_out, key, self.log, rows=rows))
                     made.append(polls_out)
+                if do_thumb:
+                    show(make_thumb_prompt(vid, thumb_out, key, self.log, rows=rows, context=context))
+                    made.append(thumb_out)
 
                 files = "\n".join(made)
                 self.root.after(0, lambda: messagebox.showinfo("Готово!", f"Сохранено:\n{files}"))
@@ -4343,6 +4449,59 @@ class UnifiedDotaStudioApp:
         threading.Thread(target=worker, daemon=True).start()
 
     # ---------------- УМНЫЙ ЦЕНЗОР WHISPER ----------------
+    def _deepseek_filter_swears(self, words, candidates, limit=400):
+        """Просит DeepSeek отсеять слова, которые только похожи на мат.
+        Возвращает отфильтрованный список индексов. Без ключа или при ошибке — исходный."""
+        key = ((self.deepseek_key_entry.get().strip() if hasattr(self, "deepseek_key_entry") else "")
+               or os.environ.get("DEEPSEEK_API_KEY", "").strip())
+        if not key or not candidates:
+            if candidates and not key:
+                self.log("[ЦЕНЗОР] Ключ DeepSeek не задан — проверяю без контекста.")
+            return candidates
+
+        work = candidates[:limit]
+        if len(candidates) > limit:
+            self.log(f"[ЦЕНЗОР] Кандидатов больше {limit} — остальные проверю локально.")
+
+        keep = set()
+        batch = 40
+        for start in range(0, len(work), batch):
+            chunk = work[start:start + batch]
+            lines = []
+            for n, idx in enumerate(chunk, 1):
+                lo, hi = max(0, idx - 5), min(len(words), idx + 6)
+                parts = []
+                for j in range(lo, hi):
+                    w = words[j][0]
+                    parts.append(f"[{w}]" if j == idx else w)
+                lines.append(f"{n}) " + " ".join(parts))
+
+            prompt = (
+                "Ниже куски речи стримера. В каждом есть слово в квадратных скобках.\n"
+                "Реши, является ли выделенное слово матом или грубым ругательством ИМЕННО В ЭТОМ контексте.\n"
+                "Обычные слова, в которых мат только чудится (мандарин, членство, лохматый, бляха, трахея), — не мат.\n"
+                "Ответь только номерами строк, где мат настоящий, через запятую. Если нигде — ответь NONE.\n\n"
+                + "\n".join(lines)
+            )
+            try:
+                answer = deepseek_chat(prompt, key, max_tokens=300,
+                                       system="Ты редактор, который чистит мат в нарезках. Отличаешь мат от похожих слов.")
+            except Exception as e:
+                self.log(f"[ЦЕНЗОР] DeepSeek недоступен, оставляю локальную проверку: {e}")
+                return candidates
+
+            text = (answer or "").upper()
+            found = {int(m.group()) for m in re.finditer(r"\d+", text)}
+            if not found and "NONE" not in text:
+                keep.update(chunk)   # непонятный ответ — ничего не выкидываем
+                continue
+            for n, idx in enumerate(chunk, 1):
+                if n in found:
+                    keep.add(idx)
+
+        keep.update(candidates[limit:])
+        return sorted(keep)
+
     def mute_audio_data(self, video_path, swear_file_path):
         if not WHISPER_AVAILABLE:
             self.log("[ЦЕНЗОР] faster-whisper не установлен. Пропуск цензуры.")
@@ -4379,43 +4538,47 @@ class UnifiedDotaStudioApp:
             self.log(f"[ЦЕНЗОР] Распознавание речи ({int(total_duration_sec//60)} мин)...")
             segments, info = model.transcribe(temp_wav, language="ru", word_timestamps=True, vad_filter=True, beam_size=1)
 
+            words = []
+            for seg in segments:
+                for w in (seg.words or []):
+                    txt = (w.word or "").strip()
+                    if txt:
+                        words.append((txt, float(w.start), float(w.end)))
+
+            candidates = [i for i, (txt, _, _) in enumerate(words) if is_bad_word(txt, swear_dict)]
+            self.log(f"[ЦЕНЗОР] Кандидатов на мат: {len(candidates)} из {len(words)} слов.")
+            approved = self._deepseek_filter_swears(words, candidates)
+            if len(approved) != len(candidates):
+                self.log(f"[ЦЕНЗОР] DeepSeek отсеял ложные срабатывания: {len(candidates)} -> {len(approved)}.")
+
             clean_audio = audio_data.copy()
             muted_count = 0
-            last_logged_time = 0
-
             fade_len = int(0.005 * rate)
             fade_out = np.linspace(1, 0, fade_len)
             fade_in = np.linspace(0, 1, fade_len)
 
-            for segment in segments:
-                if segment.end - last_logged_time >= 30.0:
-                    last_logged_time = segment.end
-                    pct = min(99.0, (segment.end / total_duration_sec) * 100.0)
-                    cur_m, cur_s = int(segment.end // 60), int(segment.end % 60)
-                    tot_m, tot_s = int(total_duration_sec // 60), int(total_duration_sec % 60)
-                    self.log(f"[ЦЕНЗОР ПРОГРЕСС] {pct:.1f}% ({cur_m}:{cur_s:02d} / {tot_m}:{tot_s:02d}) | Заглушено: {muted_count}")
+            for n, idx in enumerate(approved):
+                if n and n % 100 == 0:
+                    pct = min(99.0, (idx / max(1, len(words))) * 100.0)
+                    self.log(f"[ЦЕНЗОР ПРОГРЕСС] {pct:.0f}% | Заглушено: {muted_count}")
 
-                if not segment.words: continue
+                txt, w_start, w_end = words[idx]
+                muted_count += 1
+                s_time = max(0.0, w_start - 0.05)
+                e_time = min(total_duration_sec, w_end + 0.05)
 
-                for word_info in segment.words:
-                    word_clean = word_info.word.strip()
-                    if is_bad_word(word_clean, swear_dict):
-                        muted_count += 1
-                        s_time = max(0.0, word_info.start - 0.05)
-                        e_time = min(total_duration_sec, word_info.end + 0.05)
+                s_idx = int(s_time * rate)
+                e_idx = int(e_time * rate)
 
-                        s_idx = int(s_time * rate)
-                        e_idx = int(e_time * rate)
-
-                        if e_idx - s_idx > fade_len * 2:
-                            if len(clean_audio.shape) == 2:
-                                clean_audio[s_idx : s_idx + fade_len, :] = (clean_audio[s_idx : s_idx + fade_len, :].T * fade_out).T
-                                clean_audio[s_idx + fade_len : e_idx - fade_len, :] = 0
-                                clean_audio[e_idx - fade_len : e_idx, :] = (clean_audio[e_idx - fade_len : e_idx, :].T * fade_in).T
-                            else:
-                                clean_audio[s_idx : s_idx + fade_len] = clean_audio[s_idx : s_idx + fade_len] * fade_out
-                                clean_audio[s_idx + fade_len : e_idx - fade_len] = 0
-                                clean_audio[e_idx - fade_len : e_idx] = clean_audio[e_idx - fade_len : e_idx] * fade_in
+                if e_idx - s_idx > fade_len * 2:
+                    if len(clean_audio.shape) == 2:
+                        clean_audio[s_idx : s_idx + fade_len, :] = (clean_audio[s_idx : s_idx + fade_len, :].T * fade_out).T
+                        clean_audio[s_idx + fade_len : e_idx - fade_len, :] = 0
+                        clean_audio[e_idx - fade_len : e_idx, :] = (clean_audio[e_idx - fade_len : e_idx, :].T * fade_in).T
+                    else:
+                        clean_audio[s_idx : s_idx + fade_len] = clean_audio[s_idx : s_idx + fade_len] * fade_out
+                        clean_audio[s_idx + fade_len : e_idx - fade_len] = 0
+                        clean_audio[e_idx - fade_len : e_idx] = clean_audio[e_idx - fade_len : e_idx] * fade_in
 
             self.log(f"[ЦЕНЗОР УСПЕХ] Анализ завершен! Заглушено матов: {muted_count}")
             wavfile.write(out_clean_wav, rate, clean_audio)
