@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import urllib.request
 import urllib.error
 import tkinter as tk
@@ -152,6 +153,12 @@ _QSV_PRESETS = {"ultrafast": "veryfast", "superfast": "veryfast", "veryfast": "v
                 "faster": "medium", "fast": "fast", "medium": "medium",
                 "slow": "slow", "slower": "slower", "veryslow": "veryslow"}
 
+# Единый цветовой профиль для всех кусков (VOD, интро, реклама):
+# разный colorspace/trc внутри concat -c copy заставляет FFmpeg переинициализировать
+# filter_complex на вставке рекламы, сбрасывать PTS и дропать кадры.
+_COLOR_VF = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+_COLOR_ARGS = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+
 def video_enc_args(ffmpeg_bin, preset="ultrafast", crf=22, fps=60):
     """Аргументы видеокодека: Intel QSV, если доступен, иначе libx264 (как раньше)."""
     if use_qsv(ffmpeg_bin):
@@ -189,13 +196,56 @@ def ffmpeg_reason(stderr):
             return l
     return lines[-1] if lines else "неизвестная ошибка"
 
+class CancelledError(RuntimeError):
+    """Задача остановлена пользователем кнопкой «Стоп»."""
+
+_CANCEL_EVENT = threading.Event()
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS = set()
+
+def reset_cancel():
+    _CANCEL_EVENT.clear()
+
+def is_cancelled():
+    return _CANCEL_EVENT.is_set()
+
+def check_cancelled():
+    if _CANCEL_EVENT.is_set():
+        raise CancelledError("Остановлено пользователем.")
+
+def request_cancel():
+    _CANCEL_EVENT.set()
+    with _ACTIVE_PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for p in procs:
+        try:
+            p.terminate()
+        except Exception:
+            pass
+
+def _run_tracked(cmd):
+    """Запуск процесса с регистрацией для мгновенной остановки кнопкой «Стоп»."""
+    check_cancelled()
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, errors="replace")
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.add(p)
+    try:
+        out, err = p.communicate()
+    finally:
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.discard(p)
+    if is_cancelled():
+        raise CancelledError("Остановлено пользователем.")
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
 def ffmpeg_run(cmd, ffmpeg_bin, log=None):
     """Запуск ffmpeg: если GPU-энкодер отказал — один повтор на CPU, чтобы не терять прогон."""
-    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    r = _run_tracked(cmd)
     if r.returncode != 0 and "h264_qsv" in cmd and use_qsv(ffmpeg_bin):
         if log:
             log("[СИСТЕМА] QSV не смог закодировать — повторяю на CPU (libx264)...")
-        r = subprocess.run(swap_to_cpu(cmd), capture_output=True, text=True, errors="replace")
+        r = _run_tracked(swap_to_cpu(cmd))
     return r
 
 def ad_probe(ffmpeg_bin, ad_path):
@@ -361,21 +411,30 @@ def load_user_swears(file_path):
                 words.add(w)
     return words
 
+_SWEAR_ROOT_RE = re.compile(
+    r"ху[йяеёию]|пизд|пид[оа]р|^бля|"
+    r"(?:^|(?:за|на|по|вы|у|с|от|об|под|пере|раз|про|до|из|недо|в)[ъь]?)[её]б[аоуиёлнштс]"
+)
+
 def is_bad_word(word_str, swear_dict):
     clean = re.sub(r"[^\w]", "", word_str).lower().strip()
     if not clean or len(clean) < 2 or clean in SAFE_WORDS:
         return False
-    if clean in swear_dict:
+    if clean in swear_dict or _SWEAR_ROOT_RE.search(clean):
         return True
+    # Совпадение по началу слова (от 4 букв): поиск в середине цепляет
+    # «употреблять», «оскорблять», «колебать», «плохой», «требует»
     for bad in swear_dict:
-        if len(bad) >= 3 and bad in clean:
+        if len(bad) >= 4 and clean.startswith(bad):
             return True
     return False
 
 def parse_time_str(time_str):
     if not time_str or not time_str.strip():
         return None
-    parts = time_str.strip().split(":")
+    # принимаем и «01:00.5», и «01:00,5», и «60.5» — запятая как десятичный разделитель
+    cleaned = time_str.strip().replace(",", ".")
+    parts = cleaned.split(":")
     try:
         if len(parts) == 3:
             return float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
@@ -386,6 +445,133 @@ def parse_time_str(time_str):
     except ValueError:
         return None
     return None
+
+def parse_time_list(text):
+    """Разбирает один или несколько таймингов через запятую/точку с запятой: «01:00, 25:00, 50:00»."""
+    if not text or not str(text).strip():
+        return None
+    # если есть только одна запятая и после неё цифры без двоеточия (например «01:00,5»), это дробная секунда
+    s = str(text).strip()
+    if ";" not in s and s.count(",") == 1 and re.match(r"^\d{1,2}:\d{2},\d+$", s):
+        t = parse_time_str(s)
+        return [t] if t is not None else None
+    raw_parts = [p.strip() for p in re.split(r"[,;]+", s) if p.strip()]
+    if not raw_parts:
+        return None
+    times = []
+    for p in raw_parts:
+        t = parse_time_str(p)
+        if t is None or t < 0:
+            return None
+        times.append(float(t))
+    times.sort()
+    # убираем дубли ближе 5 с
+    uniq = []
+    for t in times:
+        if not uniq or t - uniq[-1] >= 5.0:
+            uniq.append(t)
+    return uniq
+
+def measure_audio_rms(path, ffmpeg_bin, max_sec=120):
+    """Средняя громкость (RMS) активных секунд аудиодорожки файла (для выравнивания интро и рекламы)."""
+    if not path or not os.path.exists(path):
+        return None
+    tmp = os.path.join(TEMP_DIR, f"rms_{int(time.time()*1000)}_{os.getpid()}.wav")
+    try:
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-t", str(max_sec), "-i", path,
+             "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", tmp],
+            capture_output=True, timeout=60
+        )
+        if not os.path.exists(tmp):
+            return None
+        _, data = wavfile.read(tmp)
+        data = data.astype(np.float32)
+        n = len(data) // 16000
+        if n <= 0:
+            return float(np.sqrt(np.mean(data ** 2))) if len(data) else None
+        sec_rms = np.array([np.sqrt(np.mean(data[i * 16000:(i + 1) * 16000] ** 2)) for i in range(n)])
+        active = sec_rms[sec_rms > 50.0]
+        return float(np.median(active)) if len(active) else float(np.median(sec_rms))
+    except Exception:
+        return None
+    finally:
+        if os.path.exists(tmp):
+            try: os.remove(tmp)
+            except Exception: pass
+
+def match_volume_gain(target_rms, clip_rms):
+    """Коэффициент громкости, чтобы подтянуть клип к уровню стрима (ограничен 0.25..2.5)."""
+    if not target_rms or not clip_rms or target_rms < 50.0 or clip_rms < 50.0:
+        return 1.0
+    gain = float(target_rms) / float(clip_rms)
+    return max(0.25, min(2.5, gain))
+
+def find_nearest_silence(target_t, phrases, min_t, max_t, search_radius=30.0, min_gap=0.4):
+    """Ищет ближайшую паузу в речи к target_t в пределах ±search_radius.
+    Если в target_t уже тишина — возвращает target_t. Если тишины нет — None."""
+    if not any(a <= target_t <= b for a, b in phrases):
+        return target_t
+    lo = max(min_t, target_t - search_radius)
+    hi = min(max_t, target_t + search_radius)
+    # Собираем свободные интервалы (паузы) внутри [lo, hi]
+    busy = sorted((max(lo, a), min(hi, b)) for a, b in phrases if b >= lo and a <= hi)
+    merged = []
+    for a, b in busy:
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    gaps = []
+    cur = lo
+    for a, b in merged:
+        if a - cur >= min_gap:
+            gaps.append((cur, a))
+        cur = max(cur, b)
+    if hi - cur >= min_gap:
+        gaps.append((cur, hi))
+    if not gaps:
+        return None
+    best_t, best_dist = None, float("inf")
+    for ga, gb in gaps:
+        # ставим внутрь паузы с небольшим отступом от речи (0.15 с), чтобы не резать край слова
+        pad = min(0.15, (gb - ga) * 0.25)
+        cand = max(ga + pad, min(gb - pad, target_t))
+        dist = abs(cand - target_t)
+        if dist < best_dist:
+            best_dist = dist
+            best_t = cand
+    return best_t
+
+def build_speech_boundary_windows(segments, limit, back=18.0, fwd=45.0, inner=12.0):
+    """Строит короткие окна только вокруг точек реза (начала и конца кусков),
+    объединяя пересекающиеся, чтобы не расшифровывать середины длинных сцен."""
+    raw = []
+    for s, e in segments:
+        if e - s <= inner * 2.0:
+            raw.append((max(0.0, s - back), min(limit, e + fwd)))
+        else:
+            raw.append((max(0.0, s - back), min(limit, s + inner)))
+            raw.append((max(0.0, e - inner), min(limit, e + fwd)))
+    raw.sort()
+    merged = []
+    for a, b in raw:
+        if b <= a:
+            continue
+        if merged and a <= merged[-1][1] + 2.0:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
+
+def format_time_ms(seconds):
+    """Время с миллисекундами: 01:00.500"""
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = seconds % 60
+    if h > 0:
+        return f"{h:02d}:{m:02d}:{s:06.3f}"
+    return f"{m:02d}:{s:06.3f}"
 
 def format_time_hms(seconds):
     h = int(seconds // 3600)
@@ -462,15 +648,25 @@ def detect_dota_kills(video_path, start_sec, end_sec, logger=None):
     # только белые цифры: панель счёта полупрозрачная, и без бинаризации фон «шевелится» от игры
     mask = (frames > 200).astype(np.int16)
     delta = np.abs(np.diff(mask, axis=0))
-    # боксы считаем раздельно: драка шумит в обоих, а смена цифры — только в одном
-    per_box = (delta[:, :, :BW].sum(axis=(1, 2)), delta[:, :, BW:].sum(axis=(1, 2)))
+    # боксы считаем раздельно: драка или альт-таб шумит в обоих, а смена цифры — только в одном
+    d0 = delta[:, :, :BW].sum(axis=(1, 2))
+    d1 = delta[:, :, BW:].sum(axis=(1, 2))
+    pix0 = mask[:, :, :BW].sum(axis=(1, 2))
+    pix1 = mask[:, :, BW:].sum(axis=(1, 2))
 
-    # Смена счёта — это устойчивый шаг: цифры поменялись и дальше стоят на месте.
+    # Смена счёта — устойчивый шаг ровно в одном боксе на фоне реального игрового HUD
+    # (отсекает альт-табы, переключения сцен OBS и чёрные/белые кадры)
     kill_times = []
     last_t = -999.0
     for i in range(1, len(delta) - 2):
-        stepped = any(d[i] >= 8 and d[i + 1] <= 4 and d[i + 2] <= 4 for d in per_box)
-        if not stepped:
+        one_changed = (d0[i] >= 8 and d1[i] <= 4) or (d1[i] >= 8 and d0[i] <= 4)
+        if not one_changed:
+            continue
+        settled = d0[i + 1] <= 4 and d0[i + 2] <= 4 and d1[i + 1] <= 4 and d1[i + 2] <= 4
+        if not settled:
+            continue
+        # В кадре после смены в обоих боксах должны быть белые цифры (4..240 из 480 px)
+        if not (4 <= pix0[i + 1] <= 240 and 4 <= pix1[i + 1] <= 240):
             continue
         t = start_sec + (i + 1) / float(fps)
         if t - last_t < 1.5:
@@ -496,6 +692,66 @@ def detect_dota_kills(video_path, start_sec, end_sec, logger=None):
 
     return merged_kills
 
+def detect_dota_maps(video_path, ffmpeg_bin=None, logger=None, step_sec=15, min_map_sec=720):
+    """Быстрый автопоиск границ карт Dota 2 в VOD по наличию панели счёта (1 кадр / step_sec).
+    Возвращает до 5 кортежей (start_sec, end_sec) с запасом 2 мин на драфт."""
+    if not video_path or not os.path.exists(video_path):
+        return []
+    ff = ffmpeg_bin or find_ffmpeg()
+    BW, BH = 30, 16
+    boxes = ((0.45417, 0.011111), (0.53125, 0.011111))
+    chains = [
+        f"[0:v]crop=iw*0.015625:ih*0.014815:iw*{fx}:ih*{fy},scale={BW}:{BH},format=gray[b{i}]"
+        for i, (fx, fy) in enumerate(boxes)
+    ]
+    fc = ";".join(chains) + f";[b0][b1]hstack,format=gray,fps=1/{int(step_sec)}[out]"
+    cmd = [ff, "-v", "error", "-i", video_path, "-filter_complex", fc,
+           "-map", "[out]", "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+    try:
+        raw = subprocess.run(cmd, capture_output=True).stdout
+    except Exception:
+        return []
+    fw = BW * 2
+    n = len(raw) // (fw * BH)
+    if n < 10:
+        return []
+    frames = np.frombuffer(raw[: n * fw * BH], dtype=np.uint8).reshape(n, BH, fw)
+    mask = (frames > 200).astype(np.int16)
+    pix0 = mask[:, :, :BW].sum(axis=(1, 2))
+    pix1 = mask[:, :, BW:].sum(axis=(1, 2))
+    # В игре цифры счёта белые (4..220 px), а фон боксов в основном тёмный (< 130 в среднем)
+    dark0 = frames[:, :, :BW].mean(axis=(1, 2)) < 130
+    dark1 = frames[:, :, BW:].mean(axis=(1, 2)) < 130
+    in_game = (pix0 >= 4) & (pix0 <= 220) & (pix1 >= 4) & (pix1 <= 220) & dark0 & dark1
+
+    # Сглаживаем короткие паузы/альт-табы (до 4 мин = 16 сэмплов по 15с)
+    raw_spans = []
+    start_i = None
+    for i, flag in enumerate(in_game):
+        if flag and start_i is None:
+            start_i = i
+        elif not flag and start_i is not None:
+            raw_spans.append([start_i * step_sec, i * step_sec])
+            start_i = None
+    if start_i is not None:
+        raw_spans.append([start_i * step_sec, n * step_sec])
+
+    merged = []
+    for s, e in raw_spans:
+        if merged and s - merged[-1][1] <= 240:
+            merged[-1][1] = e
+        else:
+            merged.append([s, e])
+
+    dur_total = n * step_sec
+    maps = []
+    for s, e in merged:
+        if e - s >= min_map_sec:
+            maps.append((max(0.0, s - 120.0), min(float(dur_total), e + 30.0)))
+    if logger:
+        logger(f"[АВТОКАРТЫ] Найдено карт: {len(maps[:5])}")
+    return maps[:5]
+
 def transcribe_speech_intervals(video_path, windows, logger=None):
     """Фразы речи вокруг указанных моментов. windows: [(t0, t1)]. Возвращает [(начало, конец)] в секундах исходника."""
     if not WHISPER_AVAILABLE or not windows:
@@ -503,7 +759,7 @@ def transcribe_speech_intervals(video_path, windows, logger=None):
 
     ff = find_ffmpeg()
     tmp_wav = os.path.join(TEMP_DIR, f"speech_{int(time.time()*1000)}.wav")
-    phrases = []
+    all_words = []
     try:
         for i, (w0, w1) in enumerate(windows):
             key = _cache_key(video_path, f"words|{float(w0):.2f}|{float(w1):.2f}")
@@ -527,10 +783,8 @@ def transcribe_speech_intervals(video_path, windows, logger=None):
                     os.remove(tmp_wav)
 
             for a, b in words:
-                if phrases and a - phrases[-1][1] < 1.0:
-                    phrases[-1][1] = max(phrases[-1][1], b)
-                else:
-                    phrases.append([a, b])
+                if b > a:
+                    all_words.append((float(a), float(b)))
             if logger and (i + 1) % 10 == 0:
                 logger(f"[РЕЧЬ] Проверено склеек: {i+1}/{len(windows)}")
     except Exception as e:
@@ -541,18 +795,27 @@ def transcribe_speech_intervals(video_path, windows, logger=None):
             try: os.remove(tmp_wav)
             except: pass
 
+    # Сортируем слова по времени до склейки в фразы: окна тизера и карт идут не по порядку
+    all_words.sort(key=lambda x: (x[0], x[1]))
+    phrases = []
+    for a, b in all_words:
+        if phrases and a - phrases[-1][1] < 1.0:
+            phrases[-1][1] = max(phrases[-1][1], b)
+        else:
+            phrases.append([a, b])
+
     return [tuple(p) for p in phrases]
 
-def adjust_cuts_to_speech(segments, phrases, limit, tail=3.0, lead=0.4, max_back=15.0, max_fwd=45.0):
+def adjust_cuts_to_speech(segments, phrases, limit, tail=3.0, lead=0.4, max_back=15.0, max_fwd=45.0, pad=0.35):
     """Двигает границы кусков так, чтобы не рвать речь:
     начало — к началу фразы (не дальше max_back), конец — до конца фразы + tail (не дальше max_fwd)."""
     result = []
     for s, e in segments:
         ns, ne = s, e
         for a, b in phrases:
-            if a <= s <= b:
+            if a - pad <= s <= b:
                 ns = max(0.0, min(ns, max(a - lead, s - max_back)))
-            if a <= e <= b:
+            if a <= e <= b + pad:
                 ne = min(limit, max(ne, min(b + tail, e + max_fwd)))
         result.append([ns, ne])
     return result
@@ -567,194 +830,6 @@ def extend_cuts_to_speech(segments, phrases, limit, tail=3.0):
                 end = min(limit, max(end, b + tail))
         result.append([s, end])
     return result
-
-def write_intro_sound(path, dur=4.0, sr=44100):
-    """Синтезирует звук заставки: райзер, удар, вжухи, щелчок. Без внешних сэмплов."""
-    n = int(dur * sr)
-    t = np.arange(n) / sr
-    out = np.zeros(n, dtype=np.float32)
-    rng = np.random.default_rng(7)
-
-    def noise(seconds):
-        return rng.normal(0, 1, max(1, int(seconds * sr))).astype(np.float32)
-
-    def add(sig, at, gain=1.0):
-        i = int(at * sr)
-        if i >= n:
-            return
-        j = min(n, i + len(sig))
-        out[i:j] += sig[: j - i] * gain
-
-    # райзер перед ударом: шум + свип вверх
-    rd = 0.32
-    ln = int(rd * sr)
-    ramp = (np.linspace(0, 1, ln) ** 2).astype(np.float32)
-    riser = noise(rd) * ramp * 0.45
-    sweep = np.sin(2 * np.pi * np.cumsum(np.linspace(180, 1400, ln)) / sr) * ramp * 0.30
-    add((riser + sweep).astype(np.float32), 0.0)
-
-    # удар: низкий бум + щелчок
-    idl = int(0.75 * sr)
-    tt = np.arange(idl) / sr
-    add((np.sin(2 * np.pi * 62 * tt) * np.exp(-tt * 9) * 0.9).astype(np.float32), 0.30)
-    cl = int(0.06 * sr)
-    add((noise(0.06) * np.exp(-np.arange(cl) / sr * 55) * 0.45).astype(np.float32), 0.30)
-
-    # вжухи полос
-    for at, g in ((0.38, 0.9), (0.62, 0.7), (0.90, 0.6)):
-        wd = 0.30
-        wl = int(wd * sr)
-        env = (np.sin(np.linspace(0, np.pi, wl)) ** 2).astype(np.float32)
-        w = noise(wd)[:wl] * env
-        k = 12
-        w = np.convolve(w, np.ones(k) / k, mode="same")
-        add(w.astype(np.float32), at, g * 1.6)
-
-    # щелчок на появлении текста
-    pl = int(0.12 * sr)
-    pt = np.arange(pl) / sr
-    add((np.sin(2 * np.pi * 880 * pt) * np.exp(-pt * 38) * 0.28).astype(np.float32), 1.12)
-
-    # вжух на выходе — чтобы переход в ролик не был резким
-    od = 0.5
-    ol = int(od * sr)
-    oenv = (np.sin(np.linspace(0, np.pi, ol)) ** 2).astype(np.float32)
-    ow = noise(od)[:ol] * oenv
-    ow = np.convolve(ow, np.ones(10) / 10, mode="same")
-    add(ow.astype(np.float32), max(0.0, dur - 0.55), 0.9)
-
-    # тихий низкий фон на всю длину
-    out += (np.sin(2 * np.pi * 55 * t) * 0.09 * (1 - t / dur)).astype(np.float32)
-
-    fl = int(0.35 * sr)
-    if fl < n:
-        out[-fl:] *= np.linspace(1, 0, fl, dtype=np.float32)
-
-    peak = float(np.max(np.abs(out))) or 1.0
-    out = (out / peak * 0.85).astype(np.float32)
-    wavfile.write(path, sr, np.stack([out, out], axis=1))
-    return path
-
-def make_tg_intro(avatar_path, link, out_path, ffmpeg_bin, dur=4.0):
-    """Анимированная заставка: логотип, призыв подписаться, ссылка на ТГК. Со звуком."""
-    font = "C\\:/Windows/Fonts/arialbd.ttf"
-    if not os.path.exists("C:/Windows/Fonts/arialbd.ttf"):
-        font = find_system_font()
-    link = (link or "").replace("'", "").replace(":", r"\:")
-    avatar_path = remove_fake_checkerboard_transparency(avatar_path, None)
-
-    # у картинки может быть настоящая прозрачность или чёрный фон — от этого зависит фильтр
-    logo_has_alpha = False
-    try:
-        probe_img = imread_unicode(avatar_path)
-        if probe_img is not None and probe_img.ndim == 3 and probe_img.shape[2] == 4:
-            logo_has_alpha = float((probe_img[:, :, 3] < 30).mean()) > 0.05
-    except Exception:
-        pass
-    if logo_has_alpha:
-        logo_chain = "[src2]scale=620:620:force_original_aspect_ratio=decrease,format=rgba[logo];"
-    else:
-        logo_chain = ("[src2]scale=620:620:force_original_aspect_ratio=decrease,"
-                      "format=rgba,colorkey=0x000000:0.14:0.03[logo];")
-
-    fc = (
-        f"color=c=black:s=1920x1080:r=60:d={dur}[bg];"
-        "[0:v]split=2[src1][src2];"
-        "[src1]scale=1500:1500:force_original_aspect_ratio=increase,crop=1500:1500,"
-        "gblur=sigma=80,format=rgba,colorchannelmixer=aa=0.30[glow];"
-        + logo_chain +
-        "[bg][glow]overlay=(W-w)/2:-30[g1];"
-        "[g1][logo]overlay=(W-w)/2:70[base];"
-        "[base]zoompan=z='if(lt(on,18),1+0.35*pow(1-on/18,2),1+0.05*(on-18)/222)':"
-        "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1920x1080:fps=60[z];"
-        f"color=c=0xFFD400:s=900x9:r=60:d={dur}[s1];"
-        "[z][s1]overlay=x='-900+3000*t':y=250:enable='between(t,0.28,0.85)'[k1];"
-        f"color=c=0xFF00AA:s=700x7:r=60:d={dur}[s2];"
-        "[k1][s2]overlay=x='1920-2600*t':y=640:enable='between(t,0.42,0.95)'[k2];"
-        f"color=c=0x00E5FF:s=700x7:r=60:d={dur}[s3];"
-        "[k2][s3]overlay=x='-700+2600*t':y=670:enable='between(t,0.52,1.05)'[k3];"
-        f"color=c=white:s=1920x1080:r=60:d={dur},format=rgba,colorchannelmixer=aa=0.8[fl];"
-        "[k3][fl]overlay=enable='between(t,0.28,0.33)'[k4];"
-        f"[k4]drawtext=fontfile='{font}':text='ПОДПИШИСЬ':fontcolor=0xFFD400:fontsize=86:"
-        "x=(w-tw)/2:y='745+45*(1-min(1,(t-0.95)/0.35))':"
-        "alpha='if(lt(t,0.95),0,min(1,(t-0.95)/0.35))'[d1];"
-        f"[d1]drawtext=fontfile='{font}':text='{link}':fontcolor=white:fontsize=46:"
-        "x=(w-tw)/2:y='885+30*(1-min(1,(t-1.2)/0.35))':"
-        "alpha='if(lt(t,1.2),0,min(1,(t-1.2)/0.35))'[d2];"
-        "[d2]fade=t=in:st=0:d=0.12,fade=t=out:st=3.70:d=0.30,format=yuv420p[v]"
-    )
-
-    sound_path = os.path.join(TEMP_DIR, f"intro_snd_{int(time.time()*1000)}.wav")
-    write_intro_sound(sound_path, dur)
-    try:
-        cmd = [ffmpeg_bin, "-y",
-               "-loop", "1", "-t", str(dur), "-i", avatar_path,
-               "-i", sound_path,
-               "-filter_complex", fc, "-map", "[v]", "-map", "1:a",
-               *video_enc_args(ffmpeg_bin, "ultrafast", 22, 60),
-               "-c:a", "pcm_s16le", "-ar", "44100",
-               "-t", str(dur), out_path]
-        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
-    finally:
-        try:
-            os.remove(sound_path)
-        except Exception:
-            pass
-    if r.returncode != 0:
-        raise RuntimeError("Не собралась вставка ТГК:\n" + r.stderr.strip()[-400:])
-    return out_path
-
-def make_webcam_intro(video_path, rect, start_sec, link, out_path, ffmpeg_bin, dur=4.0):
-    """Интро из кропа вебки: только стример, затемнение снизу и призыв подписаться."""
-    x, y, w, h = [int(v) for v in rect]
-    if w < 40 or h < 40:
-        raise RuntimeError("Слишком маленькая область вебки")
-    font = "C\\:/Windows/Fonts/arialbd.ttf"
-    if not os.path.exists("C:/Windows/Fonts/arialbd.ttf"):
-        font = find_system_font()
-    link = (link or "").replace("'", "").replace(":", r"\:")
-
-    _, _, _, _, total = probe_media(ffmpeg_bin, video_path)
-    start = max(0.0, float(start_sec or 0.0))
-    if total:
-        start = min(start, max(0.0, total - dur - 0.2))
-    frames = max(1, int(dur * 60))
-
-    fc = (
-        f"[0:v]crop={w}:{h}:{x}:{y},"
-        "scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1,fps=60,"
-        "eq=saturation=1.06,"
-        f"zoompan=z='1+0.05*on/{frames}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-        "d=1:s=1920x1080:fps=60,format=rgba[z];"
-        "[z]drawbox=x=0:y=790:w=1920:h=290:color=black@0.55:t=fill[dark];"
-        f"[dark]drawtext=fontfile='{font}':text='ПОДПИШИСЬ':fontcolor=0xFFD400:fontsize=86:"
-        "x=(w-tw)/2:y='850+45*(1-min(1,(t-0.9)/0.35))':"
-        "alpha='if(lt(t,0.9),0,min(1,(t-0.9)/0.35))'[d1];"
-        f"[d1]drawtext=fontfile='{font}':text='{link}':fontcolor=white:fontsize=46:"
-        "x=(w-tw)/2:y='985+30*(1-min(1,(t-1.15)/0.35))':"
-        "alpha='if(lt(t,1.15),0,min(1,(t-1.15)/0.35))'[d2];"
-        "[d2]fade=t=in:st=0:d=0.12,fade=t=out:st=3.70:d=0.30,format=yuv420p[v]"
-    )
-
-    sound_path = os.path.join(TEMP_DIR, f"intro_snd_{int(time.time()*1000)}.wav")
-    write_intro_sound(sound_path, dur)
-    try:
-        cmd = [ffmpeg_bin, "-y",
-               "-ss", f"{start:.2f}", "-t", str(dur), "-i", video_path,
-               "-i", sound_path,
-               "-filter_complex", fc, "-map", "[v]", "-map", "1:a",
-               *video_enc_args(ffmpeg_bin, "ultrafast", 22, 60),
-               "-c:a", "pcm_s16le", "-ar", "44100",
-               "-t", str(dur), out_path]
-        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
-    finally:
-        try:
-            os.remove(sound_path)
-        except Exception:
-            pass
-    if r.returncode != 0:
-        raise RuntimeError("Не собралось интро из вебки:\n" + r.stderr.strip()[-400:])
-    return out_path
 
 def probe_media(ffmpeg_bin, path):
     """(ширина, высота, fps, есть_аудио, длительность) — из заголовка файла."""
@@ -796,17 +871,25 @@ def insert_ad_at(video_path, ad_path, at_sec, out_path, ffmpeg_bin, total_hint=N
     if dur:
         at = min(at, max(0.1, dur - 0.1))
 
+    FMT = "aformat=sample_fmts=fltp:channel_layouts=stereo"
+    ad_dur_safe = ad_dur if (ad_dur and ad_dur > 0.05) else 0.0
     fc = (
-        f"[0:v]trim=0:{at:.3f},setpts=PTS-STARTPTS,fps={fps:g},setsar=1[v1];"
-        f"[0:v]trim=start={at:.3f},setpts=PTS-STARTPTS,fps={fps:g},setsar=1[v2];"
+        f"[0:v]trim=0:{at:.3f},setpts=PTS-STARTPTS,fps={fps:g},setsar=1,format=yuv420p,{_COLOR_VF}[v1];"
+        f"[0:v]trim=start={at:.3f},setpts=PTS-STARTPTS,fps={fps:g},setsar=1,format=yuv420p,{_COLOR_VF}[v2];"
         f"[1:v]scale={W}:{H}:force_original_aspect_ratio=decrease,"
-        f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps:g},format=yuv420p[vad];"
+        f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps:g},format=yuv420p,{_COLOR_VF},setpts=PTS-STARTPTS[vad];"
         "[v1][vad][v2]concat=n=3:v=1:a=0[v];"
-        f"[0:a]atrim=0:{at:.3f},asetpts=PTS-STARTPTS,aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[aa1];"
-        f"[0:a]atrim=start={at:.3f},asetpts=PTS-STARTPTS,aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[aa2];"
+        f"[0:a]atrim=0:{at:.3f},asetpts=PTS-STARTPTS,aresample=44100,{FMT},"
+        f"apad=whole_dur={at:.3f}[aa1];"
+        f"[0:a]atrim=start={at:.3f},asetpts=PTS-STARTPTS,aresample=44100,{FMT}[aa2];"
     )
     src_a = "1:a" if ad_audio else "2:a"
-    fc += f"[{src_a}]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[aad];"
+    # звук рекламы подрезаем и добиваем тишиной ровно до длины её видео
+    if ad_dur_safe:
+        fc += (f"[{src_a}]aresample=44100,{FMT},"
+               f"atrim=0:{ad_dur_safe:.3f},apad=whole_dur={ad_dur_safe:.3f}[aad];")
+    else:
+        fc += f"[{src_a}]aresample=44100,{FMT}[aad];"
     fc += "[aa1][aad][aa2]concat=n=3:v=0:a=1[a]"
 
     cmd = [ffmpeg_bin, "-y", "-i", video_path, "-i", ad_path]
@@ -1067,6 +1150,8 @@ def run_ffmpeg_with_progress(cmd, total_duration_sec, log_callback):
     """Рендер с прогрессом; при отказе GPU-энкодера повторяет на CPU."""
     try:
         return _run_ffmpeg_progress(cmd, total_duration_sec, log_callback)
+    except CancelledError:
+        raise
     except RuntimeError:
         if "h264_qsv" in cmd and use_qsv(find_ffmpeg()):
             log_callback("[СИСТЕМА] QSV не смог закодировать — повторяю на CPU (libx264)...")
@@ -1074,6 +1159,7 @@ def run_ffmpeg_with_progress(cmd, total_duration_sec, log_callback):
         raise
 
 def _run_ffmpeg_progress(cmd, total_duration_sec, log_callback):
+    check_cancelled()
     cmd_with_progress = cmd[:-1] + ["-progress", "pipe:1", cmd[-1]]
     err_log_path = os.path.join(TEMP_DIR, "ffmpeg_render_stderr.log")
 
@@ -1085,34 +1171,49 @@ def _run_ffmpeg_progress(cmd, total_duration_sec, log_callback):
             universal_newlines=True,
             bufsize=1
         )
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.add(process)
 
         last_log_time = time.time()
         out_time_sec = 0.0
         fps = "0"
 
-        for line in process.stdout:
-            line = line.strip()
-            if line.startswith("out_time_us="):
-                try:
-                    us = int(line.split("=")[1])
-                    out_time_sec = us / 1000000.0
-                except:
-                    pass
-            elif line.startswith("fps="):
-                try:
-                    fps = line.split("=")[1].strip()
-                except:
-                    fps = "0"
+        try:
+            for line in process.stdout:
+                if is_cancelled():
+                    try:
+                        process.terminate()
+                    except Exception:
+                        pass
+                    break
+                line = line.strip()
+                if line.startswith("out_time_us="):
+                    try:
+                        us = int(line.split("=")[1])
+                        out_time_sec = us / 1000000.0
+                    except:
+                        pass
+                elif line.startswith("fps="):
+                    try:
+                        fps = line.split("=")[1].strip()
+                    except:
+                        fps = "0"
 
-        now = time.time()
-        if now - last_log_time >= 2.0 and total_duration_sec > 0:
-            last_log_time = now
-            pct = min(99.0, (out_time_sec / total_duration_sec) * 100.0)
-            cur_m, cur_s = int(out_time_sec // 60), int(out_time_sec % 60)
-            tot_m, tot_s = int(total_duration_sec // 60), int(total_duration_sec % 60)
-            log_callback(f"[ПРОГРЕСС РЕНДЕРА] {pct:.1f}% ({cur_m}:{cur_s:02d} / {tot_m}:{tot_s:02d}) | Скорость: {fps} FPS")
+                now = time.time()
+                if now - last_log_time >= 2.0 and total_duration_sec > 0:
+                    last_log_time = now
+                    pct = min(99.0, (out_time_sec / total_duration_sec) * 100.0)
+                    cur_m, cur_s = int(out_time_sec // 60), int(out_time_sec % 60)
+                    tot_m, tot_s = int(total_duration_sec // 60), int(total_duration_sec % 60)
+                    log_callback(f"[ПРОГРЕСС РЕНДЕРА] {pct:.1f}% ({cur_m}:{cur_s:02d} / {tot_m}:{tot_s:02d}) | Скорость: {fps} FPS")
 
-        process.wait()
+            process.wait()
+        finally:
+            with _ACTIVE_PROCS_LOCK:
+                _ACTIVE_PROCS.discard(process)
+
+    if is_cancelled():
+        raise CancelledError("Остановлено пользователем.")
 
     if process.returncode != 0:
         err_msg = ""
@@ -1902,8 +2003,13 @@ class UnifiedDotaStudioApp:
         ttk.Label(awake_row, text="(экран может гаснуть, рендер продолжится)",
                   font=("Arial", 8, "italic")).pack(side=tk.LEFT, padx=(8, 0))
 
-        self.progress_bar = ttk.Progressbar(bottom_frame, mode='indeterminate')
-        self.progress_bar.pack(fill=tk.X, pady=(0, 4))
+        prog_row = ttk.Frame(bottom_frame)
+        prog_row.pack(fill=tk.X, pady=(0, 4))
+        self.progress_bar = ttk.Progressbar(prog_row, mode='indeterminate')
+        self.progress_bar.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.btn_stop = ttk.Button(prog_row, text="⏹ Стоп", width=10,
+                                   command=self.stop_current_task, state=tk.DISABLED)
+        self.btn_stop.pack(side=tk.LEFT, padx=(6, 0))
 
         log_frame = ttk.LabelFrame(bottom_frame, text=" Консоль событий ", padding="4")
         log_frame.pack(fill=tk.BOTH, expand=True)
@@ -2055,16 +2161,8 @@ class UnifiedDotaStudioApp:
             "smooth_cuts": _get("smooth_cuts_var", True),
             "censor_after_cut": _get("censor_after_cut_var", True),
             "audio_delay": _get("audio_delay_spin", "0"),
-            "tg_intro": _get("tg_intro_var", False),
-            "tg_avatar": _get("tg_avatar_entry"),
-            "tg_link": _get("tg_link_entry"),
-            "intro_mode": _get("intro_mode_var", "logo"),
-            "intro_cam_video": _get("intro_cam_video_entry"),
-            "intro_cam_x": _get("intro_cam_x", "1520"),
-            "intro_cam_y": _get("intro_cam_y", "720"),
-            "intro_cam_w": _get("intro_cam_w", "400"),
-            "intro_cam_h": _get("intro_cam_h", "300"),
-            "intro_cam_time": _get("intro_cam_time_entry", "00:00:30"),
+            "custom_intro": _get("custom_intro_var", False),
+            "custom_intro_file": _get("custom_intro_entry"),
             "ad_cut_on": _get("ad_cut_var", False),
             "ad_cut_file": _get("ad_cut_entry"),
             "ad_cut_time": _get("ad_cut_time_entry", "01:00"),
@@ -2220,25 +2318,17 @@ class UnifiedDotaStudioApp:
             if hasattr(self, 'smooth_cuts_var'): self.smooth_cuts_var.set(c.get("smooth_cuts", True))
             if hasattr(self, 'censor_after_cut_var'): self.censor_after_cut_var.set(c.get("censor_after_cut", True))
             _set_entry("audio_delay_spin", c.get("audio_delay", "0"))
-            if hasattr(self, 'tg_intro_var'): self.tg_intro_var.set(c.get("tg_intro", False))
-            _set_entry("tg_avatar_entry", c.get("tg_avatar", ""))
-            _set_entry("tg_link_entry", c.get("tg_link", "t.me/borodkadaxaka"))
-            if hasattr(self, 'intro_mode_var'):
-                self.intro_mode_var.set(c.get("intro_mode", "logo"))
-                self.toggle_intro_mode()
-            _set_entry("intro_cam_video_entry", c.get("intro_cam_video", ""))
-            _set_entry("intro_cam_x", c.get("intro_cam_x", "1520"))
-            _set_entry("intro_cam_y", c.get("intro_cam_y", "720"))
-            _set_entry("intro_cam_w", c.get("intro_cam_w", "400"))
-            _set_entry("intro_cam_h", c.get("intro_cam_h", "300"))
-            _set_entry("intro_cam_time_entry", c.get("intro_cam_time", "00:00:30"))
+            if hasattr(self, 'custom_intro_var'): self.custom_intro_var.set(c.get("custom_intro", False))
+            _set_entry("custom_intro_entry", c.get("custom_intro_file", ""))
             if hasattr(self, 'ad_cut_var'): self.ad_cut_var.set(c.get("ad_cut_on", False))
             _set_entry("ad_cut_entry", c.get("ad_cut_file", ""))
             _set_entry("ad_cut_time_entry", c.get("ad_cut_time", "01:00"))
             _set_entry("ad_src_entry", c.get("ad_src", ""))
             _set_entry("ad_file_entry", c.get("ad_file", ""))
             _set_entry("ad_out_entry", c.get("ad_out", ""))
-            _set_entry("ad_time_entry", c.get("ad_time", "01:00"))
+            _set_entry("ad_time_entry", c.get("ad_time", "01:00.000"))
+            if hasattr(self, "ad_time_hint"):
+                self._update_ad_time_hint()
             _set_entry("desc_video_entry", c.get("desc_video", ""))
             _set_entry("desc_out_entry", c.get("desc_out", ""))
             _set_entry("deepseek_key_entry", c.get("deepseek_key", ""))
@@ -2259,10 +2349,10 @@ class UnifiedDotaStudioApp:
             _set_entry("react_chat_vid_entry", c.get("react_chat_vid", ""))
             _set_entry("react_output_entry", c.get("react_output", ""))
             if hasattr(self, 'react_use_chat_var'): self.react_use_chat_var.set(c.get("react_use_chat", True))
-            _set_entry("react_chat_x_entry", c.get("chat_x", "35"))
-            _set_entry("react_chat_y_entry", c.get("chat_y", "240"))
-            _set_entry("react_chat_w_entry", c.get("chat_w", "340"))
-            _set_entry("react_chat_h_entry", c.get("chat_h", "550"))
+            _set_entry("react_chat_x_entry", c.get("react_chat_x", c.get("chat_x", "35")))
+            _set_entry("react_chat_y_entry", c.get("react_chat_y", c.get("chat_y", "240")))
+            _set_entry("react_chat_w_entry", c.get("react_chat_w", c.get("chat_w", "340")))
+            _set_entry("react_chat_h_entry", c.get("react_chat_h", c.get("chat_h", "550")))
             if hasattr(self, 'react_use_overlay_var'): self.react_use_overlay_var.set(c.get("react_use_overlay", True))
             _set_entry("react_overlay_file_entry", c.get("react_overlay_file", find_default_overlay_image()))
             _set_entry("react_x_entry", c.get("react_x", "1580"))
@@ -2426,6 +2516,8 @@ class UnifiedDotaStudioApp:
         self.series_mode_var = tk.StringVar(value="series")
         ttk.Radiobutton(mode_row, text="🏆 Серия карт (Финал турнира из 2–4 карт)", value="series", variable=self.series_mode_var, command=self.toggle_mode_view).pack(side=tk.LEFT, padx=(0, 20))
         ttk.Radiobutton(mode_row, text="Одиночный матч (1 игра)", value="single", variable=self.series_mode_var, command=self.toggle_mode_view).pack(side=tk.LEFT)
+        self.btn_detect_maps = ttk.Button(mode_row, text="🔎 Найти карты", command=self.auto_detect_maps)
+        self.btn_detect_maps.pack(side=tk.RIGHT)
 
         self.single_frame = ttk.Frame(bounds_box)
         ttk.Label(self.single_frame, text="Начало драфта:").pack(side=tk.LEFT)
@@ -2514,62 +2606,42 @@ class UnifiedDotaStudioApp:
         ttk.Label(tcam_row, text="W:").pack(side=tk.LEFT); self.teaser_cam_w = ttk.Entry(tcam_row, width=5); self.teaser_cam_w.insert(0, "400"); self.teaser_cam_w.pack(side=tk.LEFT, padx=2)
         ttk.Label(tcam_row, text="H:").pack(side=tk.LEFT); self.teaser_cam_h = ttk.Entry(tcam_row, width=5); self.teaser_cam_h.insert(0, "300"); self.teaser_cam_h.pack(side=tk.LEFT, padx=2)
 
-        tg_box = ttk.LabelFrame(self.tab_cutter, text=" 7. Вставка-заставка ТГК (4 сек, после хука) ", padding="6")
+        tg_box = ttk.LabelFrame(self.tab_cutter, text=" 7. Своё интро (после начальной нарезки) ", padding="6")
         tg_box.pack(fill=tk.X, pady=3)
 
         tg_top = ttk.Frame(tg_box); tg_top.pack(fill=tk.X, pady=2)
-        self.tg_intro_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(tg_top, text="Вставлять заставку с логотипом", variable=self.tg_intro_var).pack(side=tk.LEFT, padx=(0, 15))
-        ttk.Label(tg_top, text="Ссылка:").pack(side=tk.LEFT)
-        self.tg_link_entry = ttk.Entry(tg_top, width=28); self.tg_link_entry.insert(0, "t.me/borodkadaxaka"); self.tg_link_entry.pack(side=tk.LEFT, padx=5)
-        ttk.Button(tg_top, text="👁 Превью (4 сек)", command=self.preview_tg_intro).pack(side=tk.LEFT)
+        self.custom_intro_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(tg_top, text="Вставлять своё интро после хука", variable=self.custom_intro_var).pack(side=tk.LEFT, padx=(0, 15))
+        ttk.Button(tg_top, text="👁 Превью", command=self.preview_custom_intro).pack(side=tk.LEFT)
 
         tg_row = ttk.Frame(tg_box); tg_row.pack(fill=tk.X, pady=2)
-        ttk.Label(tg_row, text="Аватарка (PNG):").pack(side=tk.LEFT)
-        self.tg_avatar_entry = ttk.Entry(tg_row, width=48); self.tg_avatar_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
-        ttk.Button(tg_row, text="Обзор...", command=self.browse_tg_avatar).pack(side=tk.LEFT)
+        ttk.Label(tg_row, text="Видео:").pack(side=tk.LEFT)
+        self.custom_intro_entry = ttk.Entry(tg_row, width=48); self.custom_intro_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+        ttk.Button(tg_row, text="Обзор...", command=self.browse_custom_intro).pack(side=tk.LEFT)
+        ttk.Label(tg_box, text="Ролик подгоняется под размер и fps готового видео, звук сохраняется.",
+                  font=("Arial", 8, "italic"), foreground="#00aa00").pack(anchor=tk.W, pady=(2, 0))
 
-        tg_mode = ttk.Frame(tg_box); tg_mode.pack(fill=tk.X, pady=(4, 2))
-        ttk.Label(tg_mode, text="Вид:").pack(side=tk.LEFT, padx=(0, 8))
-        self.intro_mode_var = tk.StringVar(value="logo")
-        ttk.Radiobutton(tg_mode, text="Логотип", value="logo", variable=self.intro_mode_var,
-                        command=self.toggle_intro_mode).pack(side=tk.LEFT, padx=(0, 14))
-        ttk.Radiobutton(tg_mode, text="Только вебка Дахака", value="cam", variable=self.intro_mode_var,
-                        command=self.toggle_intro_mode).pack(side=tk.LEFT)
-
-        self.intro_cam_frame = ttk.Frame(tg_box)
-        cam_r1 = ttk.Frame(self.intro_cam_frame); cam_r1.pack(fill=tk.X, pady=2)
-        ttk.Label(cam_r1, text="Видео:").pack(side=tk.LEFT)
-        self.intro_cam_video_entry = ttk.Entry(cam_r1, width=40)
-        self.intro_cam_video_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
-        ttk.Button(cam_r1, text="Обзор...", command=self.browse_intro_cam_video).pack(side=tk.LEFT)
-
-        cam_r2 = ttk.Frame(self.intro_cam_frame); cam_r2.pack(fill=tk.X, pady=2)
-        ttk.Button(cam_r2, text="🔍 Указать вебку мышкой", command=self.open_intro_cam_selector).pack(side=tk.LEFT, padx=(0, 12))
-        ttk.Label(cam_r2, text="X:").pack(side=tk.LEFT); self.intro_cam_x = ttk.Entry(cam_r2, width=5); self.intro_cam_x.insert(0, "1520"); self.intro_cam_x.pack(side=tk.LEFT, padx=2)
-        ttk.Label(cam_r2, text="Y:").pack(side=tk.LEFT); self.intro_cam_y = ttk.Entry(cam_r2, width=5); self.intro_cam_y.insert(0, "720"); self.intro_cam_y.pack(side=tk.LEFT, padx=2)
-        ttk.Label(cam_r2, text="W:").pack(side=tk.LEFT); self.intro_cam_w = ttk.Entry(cam_r2, width=5); self.intro_cam_w.insert(0, "400"); self.intro_cam_w.pack(side=tk.LEFT, padx=2)
-        ttk.Label(cam_r2, text="H:").pack(side=tk.LEFT); self.intro_cam_h = ttk.Entry(cam_r2, width=5); self.intro_cam_h.insert(0, "300"); self.intro_cam_h.pack(side=tk.LEFT, padx=2)
-        ttk.Label(cam_r2, text="С секунды:").pack(side=tk.LEFT, padx=(10, 0))
-        self.intro_cam_time_entry = ttk.Entry(cam_r2, width=8); self.intro_cam_time_entry.insert(0, "00:00:30"); self.intro_cam_time_entry.pack(side=tk.LEFT, padx=4)
-
-        adv_box = ttk.LabelFrame(self.tab_cutter, text=" 8. Реклама в готовый ролик (только если тишина) ", padding="6")
+        adv_box = ttk.LabelFrame(self.tab_cutter, text=" 8. Реклама в готовый ролик (в ближайшей паузе речи) ", padding="6")
         adv_box.pack(fill=tk.X, pady=3)
 
         adv_top = ttk.Frame(adv_box); adv_top.pack(fill=tk.X, pady=2)
         self.ad_cut_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(adv_top, text="Вставлять рекламный ролик", variable=self.ad_cut_var).pack(side=tk.LEFT, padx=(0, 15))
         ttk.Label(adv_top, text="На:").pack(side=tk.LEFT)
-        self.ad_cut_time_entry = ttk.Entry(adv_top, width=10); self.ad_cut_time_entry.insert(0, "01:00"); self.ad_cut_time_entry.pack(side=tk.LEFT, padx=5)
-        ttk.Label(adv_top, text="(если стример в этот момент молчит)", font=("Arial", 8, "italic"), foreground="#00aa00").pack(side=tk.LEFT)
+        self.ad_cut_time_entry = ttk.Entry(adv_top, width=22); self.ad_cut_time_entry.insert(0, "01:00"); self.ad_cut_time_entry.pack(side=tk.LEFT, padx=5)
+        ttk.Label(adv_top, text="(один или несколько через запятую; ищет паузу ±30с)", font=("Arial", 8, "italic"), foreground="#00aa00").pack(side=tk.LEFT)
 
         adv_row = ttk.Frame(adv_box); adv_row.pack(fill=tk.X, pady=2)
         ttk.Label(adv_row, text="Ролик (MP4):").pack(side=tk.LEFT)
         self.ad_cut_entry = ttk.Entry(adv_row, width=48); self.ad_cut_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
         ttk.Button(adv_row, text="Обзор...", command=self.browse_ad_cut_file).pack(side=tk.LEFT)
 
-        self.btn_run_cutter = ttk.Button(self.tab_cutter, text="▶ СОБРАТЬ ФИНАЛ (БЕЗ РАССИНХРОНА)", command=self.start_cutter)
-        self.btn_run_cutter.pack(fill=tk.X, pady=6, ipady=5)
+        run_row = ttk.Frame(self.tab_cutter)
+        run_row.pack(fill=tk.X, pady=6)
+        self.btn_run_cutter = ttk.Button(run_row, text="▶ СОБРАТЬ ФИНАЛ (БЕЗ РАССИНХРОНА)", command=self.start_cutter)
+        self.btn_run_cutter.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=5)
+        self.btn_plan_cutter = ttk.Button(run_row, text="📋 Проверить план", command=self.start_cutter_plan)
+        self.btn_plan_cutter.pack(side=tk.LEFT, padx=(6, 0), ipady=5)
 
     def browse_cut_input(self):
         fn = filedialog.askopenfilename(title="Выберите VOD", filetypes=[("Видео", "*.mp4 *.mkv *.avi *.ts *.flv"), ("Все", "*.*")])
@@ -2617,84 +2689,129 @@ class UnifiedDotaStudioApp:
             self.cut_output_entry.delete(0, tk.END); self.cut_output_entry.insert(0, os.path.normpath(fn))
             self.save_settings()
 
-    def browse_tg_avatar(self):
-        fn = filedialog.askopenfilename(title="Выберите аватарку", filetypes=[("Картинка", "*.png *.jpg *.jpeg *.webp"), ("Все", "*.*")])
+    def browse_custom_intro(self):
+        fn = filedialog.askopenfilename(title="Выберите своё интро",
+                                        filetypes=[("Видео", "*.mp4 *.mov *.mkv *.webm"), ("Все", "*.*")])
         if fn:
-            self.tg_avatar_entry.delete(0, tk.END); self.tg_avatar_entry.insert(0, os.path.normpath(fn))
-            self.tg_intro_var.set(True)
+            self.custom_intro_entry.delete(0, tk.END)
+            self.custom_intro_entry.insert(0, os.path.normpath(fn))
+            self.custom_intro_var.set(True)
             self.save_settings()
 
-    def toggle_intro_mode(self):
-        if not hasattr(self, "intro_cam_frame"):
-            return
-        if self.intro_mode_var.get() == "cam":
-            self.intro_cam_frame.pack(fill=tk.X, pady=2)
+    def prepare_intro_clip(self, out_path, target_rms=None):
+        """Подгоняет своё интро под параметры готового видео, чтобы склейка не развалилась."""
+        src = self.custom_intro_entry.get().strip()
+        if not src or not os.path.exists(src):
+            raise RuntimeError("Выберите файл интро")
+
+        W, H, fps, has_audio, dur = probe_media(self.ffmpeg_bin, src)
+        if not dur:
+            raise RuntimeError("Не удалось прочитать интро")
+        # Квантуем длительность к 1/60 с, чтобы видео и аудио интро совпали до кадра
+        dur = max(0.5, round(float(dur) * 60.0) / 60.0)
+        # целевые параметры берём с исходного VOD из вкладки.
+        # fps жёстко 60, yuv420p, pcm_s16le 44100 stereo: иначе склейка -c copy развалится
+        vid = self.cut_input_entry.get().strip()
+        vw, vh, _, _, _ = probe_media(self.ffmpeg_bin, vid) if vid and os.path.exists(vid) else (None, None, None, None, None)
+        vw = vw or 1920
+        vh = vh or 1080
+        out_fps = 60
+
+        vf = (f"scale={vw}:{vh}:force_original_aspect_ratio=decrease,"
+              f"pad={vw}:{vh}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,"
+              f"fps={out_fps},format=yuv420p,{_COLOR_VF},trim=0:{dur:.4f},setpts=PTS-STARTPTS")
+        af_parts = ["asetpts=PTS-STARTPTS", "aresample=44100:first_pts=0",
+                    "aformat=sample_fmts=s16:channel_layouts=stereo"]
+        if has_audio and target_rms:
+            intro_rms = measure_audio_rms(src, self.ffmpeg_bin, max_sec=30)
+            gain = match_volume_gain(target_rms, intro_rms)
+            if abs(gain - 1.0) > 0.08:
+                af_parts.append(f"volume={gain:.3f}")
+                self.log(f"[ИНТРО] Выровнял громкость интро под стрим (x{gain:.2f}).")
+        # подрезаем и добиваем тишиной ровно до длины видео интро — иначе звук всего ролика съедет
+        af_parts.append(f"atrim=0:{dur:.4f}")
+        af_parts.append(f"apad=whole_dur={dur:.4f}")
+
+        cmd = [self.ffmpeg_bin, "-y", "-i", src]
+        if not has_audio:
+            cmd += ["-f", "lavfi", "-t", f"{dur:.4f}", "-i", "anullsrc=r=44100:cl=stereo",
+                    "-map", "0:v", "-map", "1:a"]
         else:
-            self.intro_cam_frame.pack_forget()
+            cmd += ["-map", "0:v", "-map", "0:a"]
+        cmd += ["-vf", vf, "-af", ",".join(af_parts), "-t", f"{dur:.4f}"]
+        cmd += video_enc_args(self.ffmpeg_bin, "ultrafast", 22, out_fps) + _COLOR_ARGS
+        # звук строго как у остальных кусков: PCM 44100 stereo, иначе потоковая склейка даст шум
+        cmd += ["-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2", out_path]
+        r = ffmpeg_run(cmd, self.ffmpeg_bin, self.log)
+        if r.returncode != 0:
+            raise RuntimeError("Интро не подготовилось:\n" + r.stderr.strip()[-300:])
+        return probe_media(self.ffmpeg_bin, out_path)[4] or dur
 
-    def browse_intro_cam_video(self):
-        fn = filedialog.askopenfilename(title="Видео, из которого берём вебку",
-                                        filetypes=[("Видео", "*.mp4 *.mkv *.mov *.avi"), ("Все", "*.*")])
-        if fn:
-            self.intro_cam_video_entry.delete(0, tk.END)
-            self.intro_cam_video_entry.insert(0, os.path.normpath(fn))
-            self.save_settings()
-
-    def open_intro_cam_selector(self):
-        video_p = self.intro_cam_video_entry.get().strip()
-        if not video_p or not os.path.exists(video_p):
-            messagebox.showerror("Ошибка", "Сначала выберите видео!"); return
-        if not CV2_AVAILABLE:
-            messagebox.showerror("Ошибка", "cv2 не установлен!"); return
-
-        cap = cv2.VideoCapture(video_p)
-        total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(total_f * 0.35))
-        ret, frame = cap.read()
-        cap.release()
-        if not ret or frame is None:
-            messagebox.showerror("Ошибка", "Не удалось прочитать кадр!"); return
-
-        win = "Выделите ВЕБКУ мышкой и нажмите ENTER"
-        cv2.namedWindow(win, cv2.WINDOW_NORMAL)
-        cv2.resizeWindow(win, 1280, 720)
-        ux, uy, uw, uh = cv2.selectROI(win, frame, fromCenter=False, showCrosshair=True)
-        cv2.destroyAllWindows()
-        if uw > 40 and uh > 40:
-            for entry, val in ((self.intro_cam_x, ux), (self.intro_cam_y, uy),
-                               (self.intro_cam_w, uw), (self.intro_cam_h, uh)):
-                entry.delete(0, tk.END)
-                entry.insert(0, str(val))
-            self.save_settings()
-
-    def _build_intro(self, out_path):
-        """Собирает интро в выбранном виде: логотип или кроп вебки."""
-        mode = self.intro_mode_var.get() if hasattr(self, "intro_mode_var") else "logo"
-        link = self.tg_link_entry.get().strip()
-        if mode == "cam":
-            src = self.intro_cam_video_entry.get().strip()
-            if not src or not os.path.exists(src):
-                raise RuntimeError("Выберите видео, из которого брать вебку")
-            try:
-                rect = (int(self.intro_cam_x.get()), int(self.intro_cam_y.get()),
-                        int(self.intro_cam_w.get()), int(self.intro_cam_h.get()))
-            except Exception:
-                raise RuntimeError("Координаты вебки должны быть числами")
-            start = parse_time_str(self.intro_cam_time_entry.get()) or 0.0
-            return make_webcam_intro(src, rect, start, link, out_path, self.ffmpeg_bin)
-        av = self.tg_avatar_entry.get().strip()
-        if not av or not os.path.exists(av):
-            raise RuntimeError("Выберите аватарку PNG")
-        return make_tg_intro(av, link, out_path, self.ffmpeg_bin)
-
-    def preview_tg_intro(self):
-        out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tg_intro_preview.mp4")
+    def preview_custom_intro(self):
+        out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "intro_preview.mp4")
         try:
-            self._build_intro(out)
-            self.log(f"[ТГК] Превью собрано: {out}")
+            self.prepare_intro_clip(out)
+            self.log(f"[ИНТРО] Превью собрано: {out}")
             os.startfile(out)
         except Exception as e:
             messagebox.showerror("Ошибка", str(e))
+
+    def auto_detect_maps(self):
+        inp = self.cut_input_entry.get().strip()
+        if not inp or not os.path.exists(inp):
+            messagebox.showerror("Ошибка", "Сначала выберите исходный VOD!")
+            return
+        self.set_busy(True)
+
+        def worker():
+            try:
+                self.log(f"[АВТОКАРТЫ] Сканирую VOD (1 кадр / 15 с): {os.path.basename(inp)}...")
+                found = detect_dota_maps(inp, self.ffmpeg_bin, self.log)
+                if not found:
+                    self.log("[АВТОКАРТЫ] Игровой HUD Dota 2 не найден — проверьте разрешение или задайте карты вручную.")
+                    return
+
+                def apply_maps():
+                    if len(found) == 1:
+                        self.series_mode_var.set("single")
+                        self.toggle_mode_view()
+                        self.start_time_entry.delete(0, tk.END); self.start_time_entry.insert(0, format_time_hms(found[0][0]))
+                        self.end_time_entry.delete(0, tk.END); self.end_time_entry.insert(0, format_time_hms(found[0][1]))
+                    else:
+                        self.series_mode_var.set("series")
+                        self.toggle_mode_view()
+                        pairs = [(self.m1_s, self.m1_e), (self.m2_s, self.m2_e), (self.m3_s, self.m3_e),
+                                 (self.m4_s, self.m4_e), (self.m5_s, self.m5_e)]
+                        for idx, (es, ee) in enumerate(pairs):
+                            es.delete(0, tk.END); ee.delete(0, tk.END)
+                            if idx < len(found):
+                                es.insert(0, format_time_hms(found[idx][0]))
+                                ee.insert(0, format_time_hms(found[idx][1]))
+                    self.save_settings()
+                    summary = "\n".join(
+                        f"Карта {i + 1}: {format_time_hms(s)} — {format_time_hms(e)} ({int((e - s) // 60)} мин)"
+                        for i, (s, e) in enumerate(found)
+                    )
+                    self.log("[АВТОКАРТЫ] Заполнены границы:\n" + summary)
+                    messagebox.showinfo("Карты найдены", f"Найдено карт: {len(found)}\n\n{summary}")
+
+                self.root.after(0, apply_maps)
+            except CancelledError:
+                self.log("[АВТОКАРТЫ] Поиск остановлен пользователем.")
+            except Exception as e:
+                self.log(f"[АВТОКАРТЫ] Ошибка: {e}")
+            finally:
+                self.root.after(0, self.set_busy, False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def start_cutter_plan(self):
+        self.save_settings()
+        inp = self.cut_input_entry.get().strip()
+        if not inp or not os.path.exists(inp):
+            messagebox.showerror("Ошибка", "Исходный VOD не найден!"); return
+        self.set_busy(True)
+        threading.Thread(target=self.run_cutter_pipeline, args=(inp, "", "", "", "", True), daemon=True).start()
 
     def start_cutter(self):
         self.save_settings()
@@ -2713,22 +2830,17 @@ class UnifiedDotaStudioApp:
         if self.censor_after_cut_var.get() and (not sw_file or not os.path.exists(sw_file)):
             messagebox.showerror("Ошибка", "ru_curse_words.txt не найден!"); return
 
-        if self.tg_intro_var.get():
-            if getattr(self, "intro_mode_var", None) is not None and self.intro_mode_var.get() == "cam":
-                v = self.intro_cam_video_entry.get().strip()
-                if not v or not os.path.exists(v):
-                    messagebox.showerror("Ошибка", "Выберите видео для интро из вебки!"); return
-            else:
-                tg_av = self.tg_avatar_entry.get().strip()
-                if not tg_av or not os.path.exists(tg_av):
-                    messagebox.showerror("Ошибка", "Выберите аватарку для вставки ТГК!"); return
+        if getattr(self, "custom_intro_var", None) is not None and self.custom_intro_var.get():
+            ci = self.custom_intro_entry.get().strip()
+            if not ci or not os.path.exists(ci):
+                messagebox.showerror("Ошибка", "Выберите файл интро!"); return
 
         if getattr(self, "ad_cut_var", None) is not None and self.ad_cut_var.get():
             adf = self.ad_cut_entry.get().strip()
             if not adf or not os.path.exists(adf):
                 messagebox.showerror("Ошибка", "Выберите рекламный ролик для вставки!"); return
-            if parse_time_str(self.ad_cut_time_entry.get()) is None:
-                messagebox.showerror("Ошибка", "Тайминг рекламы в формате 01:00"); return
+            if not parse_time_list(self.ad_cut_time_entry.get()):
+                messagebox.showerror("Ошибка", "Тайминг рекламы в формате 01:00 или 01:00, 25:00"); return
 
         out_dir = os.path.dirname(os.path.abspath(out))
         if out_dir: os.makedirs(out_dir, exist_ok=True)
@@ -2736,7 +2848,7 @@ class UnifiedDotaStudioApp:
         self.set_busy(True)
         threading.Thread(target=self.run_cutter_pipeline, args=(inp, chat_vid, out, sw_file, png_file), daemon=True).start()
 
-    def run_cutter_pipeline(self, video_path, chat_video_path, output_path, swears_file, png_overlay):
+    def run_cutter_pipeline(self, video_path, chat_video_path, output_path, swears_file, png_overlay, dry_run=False):
         temp_audio = os.path.join(TEMP_DIR, "temp_analysis_audio.wav")
         temp_clips_dir = os.path.join(TEMP_DIR, "temp_clips_vod")
         temp_list = os.path.join(temp_clips_dir, "list.txt")
@@ -2964,12 +3076,13 @@ class UnifiedDotaStudioApp:
                 all_story_segments.extend(selected_for_map)
 
             # Границы по речи: не начинать и не обрывать фразу на середине.
-            # Тизер тоже правим, но мягче — он короткий и должен остаться коротким.
+            # Берём короткие окна вокруг точек реза — быстрее в 2-4 раза на длинных драках.
             phrases = []
             if (all_story_segments or teaser_segments) and WHISPER_AVAILABLE:
+                check_cancelled()
                 all_for_speech = teaser_segments + all_story_segments
-                windows = [(max(0.0, s - 20.0), min(total_video_dur, e + 45.0)) for s, e in all_for_speech]
-                self.log(f"[РЕЧЬ] Проверяю границы {len(all_for_speech)} кусков...")
+                windows = build_speech_boundary_windows(all_for_speech, total_video_dur)
+                self.log(f"[РЕЧЬ] Проверяю границы {len(all_for_speech)} кусков ({len(windows)} окон)...")
                 phrases = transcribe_speech_intervals(video_path, windows, self.log)
                 if phrases:
                     moved = 0
@@ -3020,38 +3133,119 @@ class UnifiedDotaStudioApp:
             self.log("=" * 60)
             self.log(f"ВСЕ КАРТЫ СОБРАНЫ: {len(all_story_segments)} сцен. Хронометраж: {int(total_s//60)} мин ({int(total_s//3600)}ч {int((total_s%3600)//60)}м).")
 
-            # 8. Реклама в готовый ролик: ставим только если в этот момент стример молчит
-            ad_cut_at_out = None
+            active_rms = rms_values[rms_values > 50.0]
+            stream_rms = float(np.median(active_rms)) if len(active_rms) else None
+
+            # 7. Своё интро готовим ДО расчёта рекламы, чтобы точно знать его длительность
+            # и учитывать сдвиг таймлайна в temp_concat_video
+            do_tg_intro = bool(getattr(self, "custom_intro_var", None) is not None and self.custom_intro_var.get())
+            intro_dur = 0.0
+            if do_tg_intro:
+                if dry_run:
+                    intro_src = self.custom_intro_entry.get().strip() if hasattr(self, "custom_intro_entry") else ""
+                    if intro_src and os.path.exists(intro_src):
+                        intro_dur = probe_media(self.ffmpeg_bin, intro_src)[4] or 0.0
+                        intro_dur = round(float(intro_dur) * 60.0) / 60.0 if intro_dur else 0.0
+                    else:
+                        do_tg_intro = False
+                else:
+                    os.makedirs(temp_clips_dir, exist_ok=True)
+                    self.log("[ИНТРО] Готовлю своё интро...")
+                    try:
+                        intro_dur = self.prepare_intro_clip(
+                            os.path.join(temp_clips_dir, "custom_intro.mkv"), target_rms=stream_rms
+                        ) or 0.0
+                    except CancelledError:
+                        raise
+                    except Exception as e:
+                        self.log(f"[ИНТРО] Не подготовилось, пропускаю: {e}")
+                        do_tg_intro = False
+                if do_tg_intro and intro_dur > 0:
+                    total_s += intro_dur
+
+            # 8. Реклама в готовый ролик: один или несколько таймингов, поиск ближайшей паузы ±30с
+            # Тайминги считаются уже по реальному таймлайну temp_concat_video (с учётом интро)
+            ad_cut_points = []
             ad_cut_dur = 0.0
             ad_cut_has_audio = False
-            ad_cut_time = parse_time_str(self.ad_cut_time_entry.get()) if hasattr(self, "ad_cut_time_entry") else None
+            ad_gain = 1.0
+            ad_req_times = parse_time_list(self.ad_cut_time_entry.get()) if hasattr(self, "ad_cut_time_entry") else None
             ad_cut_file = self.ad_cut_entry.get().strip() if hasattr(self, "ad_cut_entry") else ""
-            if (self.ad_cut_var.get() if hasattr(self, "ad_cut_var") else False) and ad_cut_time and os.path.exists(ad_cut_file):
-                src_t = output_to_source_time(teaser_segments + all_story_segments, ad_cut_time)
-                if src_t is None:
-                    self.log("[РЕКЛАМА] Тайминг за пределами ролика — вставка пропущена.")
-                else:
-                    phrases = transcribe_speech_intervals(video_path, [(max(0.0, src_t - 4.0), src_t + 6.0)], self.log)
-                    if any(a <= src_t <= b for a, b in phrases):
-                        self.log(f"[РЕКЛАМА] На {format_time_hms(ad_cut_time)} стример говорит — вставка пропущена.")
+            if (self.ad_cut_var.get() if hasattr(self, "ad_cut_var") else False) and ad_req_times and os.path.exists(ad_cut_file):
+                _, _, _, ad_cut_has_audio, raw_ad_dur = probe_media(self.ffmpeg_bin, ad_cut_file)
+                ad_cut_dur = round(float(raw_ad_dur) * 60.0) / 60.0 if raw_ad_dur else 0.0
+                if ad_cut_has_audio and stream_rms:
+                    ad_rms = measure_audio_rms(ad_cut_file, self.ffmpeg_bin, max_sec=60)
+                    ad_gain = match_volume_gain(stream_rms, ad_rms)
+                    if abs(ad_gain - 1.0) > 0.08:
+                        self.log(f"[РЕКЛАМА] Выровнял громкость рекламы под стрим (x{ad_gain:.2f}).")
+
+                base_dur_out = total_s  # уже включает intro_dur
+                intro_s = teaser_total_s
+                intro_e = teaser_total_s + intro_dur
+                all_out_segs = teaser_segments + all_story_segments
+
+                for req_t in ad_req_times:
+                    check_cancelled()
+                    # Не режем само интро пополам: если тайминг попал в интро, сдвигаем сразу после него
+                    if do_tg_intro and intro_dur > 0 and intro_s <= req_t <= intro_e:
+                        self.log(f"[РЕКЛАМА] {format_time_hms(req_t)} попадает на интро — переношу после интро ({format_time_hms(intro_e + 1.0)}).")
+                        req_t = intro_e + 1.0
+                    if req_t <= 1.0 or req_t >= base_dur_out - 1.0:
+                        self.log(f"[РЕКЛАМА] Тайминг {format_time_hms(req_t)} за пределами ролика — пропуск.")
+                        continue
+                    # Переводим время в temp_concat_video во время без интро -> затем в время исходного VOD
+                    no_intro_t = req_t - intro_dur if (do_tg_intro and intro_dur > 0 and req_t > intro_e) else req_t
+                    src_t = output_to_source_time(all_out_segs, no_intro_t)
+                    if src_t is None:
+                        continue
+                    ad_phrases = transcribe_speech_intervals(
+                        video_path, [(max(0.0, src_t - 35.0), min(total_video_dur, src_t + 35.0))], self.log
+                    )
+                    best_src = find_nearest_silence(src_t, ad_phrases, 0.0, total_video_dur, search_radius=30.0)
+                    if best_src is None:
+                        self.log(f"[РЕКЛАМА] Около {format_time_hms(req_t)} (±30с) стример говорит без пауз — пропуск.")
+                        continue
+                    shift_s = best_src - src_t
+                    chosen_out = max(1.0, min(base_dur_out - 1.0, req_t + shift_s))
+                    if do_tg_intro and intro_dur > 0 and intro_s <= chosen_out <= intro_e:
+                        chosen_out = min(base_dur_out - 1.0, intro_e + 0.5)
+                    # Квантуем точку вставки к 1/60 с для точного совпадения видеокадра и аудиосэмпла
+                    chosen_out = round(chosen_out * 60.0) / 60.0
+                    if ad_cut_points and chosen_out - ad_cut_points[-1] < 15.0:
+                        continue
+                    ad_cut_points.append(chosen_out)
+                    total_s += (ad_cut_dur or 0.0)
+                    if abs(shift_s) < 0.2:
+                        self.log(f"[РЕКЛАМА] Тишина — ставлю ролик на {format_time_hms(chosen_out)}.")
                     else:
-                        _, _, _, ad_cut_has_audio, ad_cut_dur = probe_media(self.ffmpeg_bin, ad_cut_file)
-                        ad_cut_at_out = float(ad_cut_time)
-                        total_s += (ad_cut_dur or 0.0)
-                        self.log(f"[РЕКЛАМА] Тишина — ставлю ролик на {format_time_hms(ad_cut_time)}.")
+                        self.log(f"[РЕКЛАМА] Сдвинул на ближайшую паузу ({shift_s:+.1f}с) -> {format_time_hms(chosen_out)}.")
+
+            if dry_run:
+                self.log("=" * 60)
+                self.log("[ПЛАН НАРЕЗКИ — БЕЗ РЕНДЕРА]")
+                self.log(f"Тизер: {len(teaser_segments)} фрагм. ({int(teaser_total_s)} с)")
+                for i, (s, e) in enumerate(teaser_segments, 1):
+                    self.log(f"  Хук #{i}: {format_time_hms(s)} -> {format_time_hms(e)} ({int(e - s)} с)")
+                if do_tg_intro and intro_dur > 0:
+                    self.log(f"Своё интро: после хука ({intro_dur:.1f} с)")
+                self.log(f"Основной монтаж: {len(all_story_segments)} сцен")
+                for i, (s, e) in enumerate(all_story_segments, 1):
+                    self.log(f"  Сцена #{i:02d}: {format_time_hms(s)} -> {format_time_hms(e)} ({int(e - s)} с)")
+                if ad_cut_points:
+                    self.log("Реклама: " + ", ".join(format_time_hms(t) for t in ad_cut_points))
+                self.log(f"Итоговый хронометраж: {int(total_s // 60)} мин ({int(total_s // 3600)}ч {int((total_s % 3600) // 60)}м)")
+                self.log("=" * 60)
+                self.root.after(0, lambda: messagebox.showinfo(
+                    "План нарезки",
+                    f"Сцен: {len(all_story_segments)} (+ хук {len(teaser_segments)})\n"
+                    f"Итоговый хронометраж: {int(total_s // 60)} мин ({int(total_s // 3600)}ч {int((total_s % 3600) // 60)}м)\n"
+                    f"Подробности в консоли событий."
+                ))
+                return
 
             os.makedirs(temp_clips_dir, exist_ok=True)
             if do_chat: os.makedirs(temp_chat_clips_dir, exist_ok=True)
-
-            tg_avatar = self.tg_avatar_entry.get().strip()
-            do_tg_intro = bool(self.tg_intro_var.get())
-            if do_tg_intro:
-                self.log("[ТГК] Собираю вставку-заставку 4 с...")
-                try:
-                    self._build_intro(os.path.join(temp_clips_dir, "tg_intro.mkv"))
-                except Exception as e:
-                    self.log(f"[ТГК] Заставка не собралась, пропускаю: {e}")
-                    do_tg_intro = False
 
             clip_names = []
             chat_clip_names = []
@@ -3073,14 +3267,21 @@ class UnifiedDotaStudioApp:
                 except Exception as e:
                     self.log(f"[ХУК] Неверные координаты вебки: {e}")
 
-            for tidx, (ts, te) in enumerate(teaser_segments + all_story_segments):
+            all_cut_segs = teaser_segments + all_story_segments
+            n_cuts = len(all_cut_segs)
+            workers = 1 if use_qsv(self.ffmpeg_bin) else min(3, max(1, (os.cpu_count() or 2) // 2))
+            if workers > 1 and n_cuts > 1:
+                self.log(f"[НАРЕЗКА] Параллельная нарезка {n_cuts} кусков в {workers} потоках...")
+
+            def _cut_one(tidx, ts, te):
+                check_cancelled()
                 fn = f"cut_{tidx:04d}.mkv"
                 dur = te - ts
 
                 cam_prefix = ""
                 if teaser_cam_vf and tidx < len(teaser_segments):
                     cam_prefix = teaser_cam_vf
-                base_vf = cam_prefix + "setpts=PTS-STARTPTS"
+                base_vf = cam_prefix + f"setsar=1,format=yuv420p,{_COLOR_VF},setpts=PTS-STARTPTS"
                 base_af = "asetpts=PTS-STARTPTS,aresample=44100:first_pts=0"
 
                 # Плавное микро-затухание по краям каждого отрезка
@@ -3092,15 +3293,16 @@ class UnifiedDotaStudioApp:
                     "-vf", base_vf,
                     "-af", base_af,
                     *video_enc_args(self.ffmpeg_bin, "ultrafast", 22, 60),
-                    "-c:a", "pcm_s16le", "-ar", "44100"
+                    *_COLOR_ARGS,
+                    "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2"
                 ]
 
                 cmd_cut = [self.ffmpeg_bin, "-y", "-ss", str(ts), "-to", str(te), "-i", video_path] + slice_enc_args + [os.path.join(temp_clips_dir, fn)]
                 res_cut = ffmpeg_run(cmd_cut, self.ffmpeg_bin, self.log)
                 if res_cut.returncode != 0:
                     raise RuntimeError(f"Кусок {fn} не вырезался:\n{res_cut.stderr.strip()[-300:]}")
-                clip_names.append(fn)
 
+                cfn = None
                 if do_chat:
                     cfn = f"chat_{tidx:04d}.mkv"
                     chat_vf = "setpts=PTS-STARTPTS"
@@ -3113,19 +3315,54 @@ class UnifiedDotaStudioApp:
                     res_ccut = ffmpeg_run(cmd_ccut, self.ffmpeg_bin, self.log)
                     if res_ccut.returncode != 0:
                         raise RuntimeError(f"Чат {cfn} не вырезался:\n{res_ccut.stderr.strip()[-300:]}")
+                return tidx, fn, cfn
+
+            cut_results = {}
+            if workers > 1 and n_cuts > 1:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futs = [pool.submit(_cut_one, i, ts, te) for i, (ts, te) in enumerate(all_cut_segs)]
+                    done_cnt = 0
+                    for fut in as_completed(futs):
+                        tidx, fn, cfn = fut.result()
+                        cut_results[tidx] = (fn, cfn)
+                        done_cnt += 1
+                        if done_cnt % 5 == 0 or done_cnt == n_cuts:
+                            self.log(f"[НАРЕЗКА] Готово кусков: {done_cnt}/{n_cuts}")
+            else:
+                for i, (ts, te) in enumerate(all_cut_segs):
+                    tidx, fn, cfn = _cut_one(i, ts, te)
+                    cut_results[tidx] = (fn, cfn)
+                    if (i + 1) % 5 == 0 or (i + 1) == n_cuts:
+                        self.log(f"[НАРЕЗКА] Готово кусков: {i + 1}/{n_cuts}")
+
+            for i in range(n_cuts):
+                fn, cfn = cut_results[i]
+                clip_names.append(fn)
+                if do_chat and cfn:
                     chat_clip_names.append(cfn)
 
             if do_tg_intro:
-                clip_names.insert(len(teaser_segments), "tg_intro.mkv")
+                clip_names.insert(len(teaser_segments), "custom_intro.mkv")
                 if do_chat:
-                    cts = all_story_segments[0][0] if all_story_segments else 0.0
-                    cfn = "chat_tg_intro.mkv"
-                    ffmpeg_run([self.ffmpeg_bin, "-y", "-ss", str(cts), "-to", str(cts + 4.0),
-                                "-i", chat_video_path, "-vf", "setpts=PTS-STARTPTS"] +
-                               video_enc_args(self.ffmpeg_bin, "ultrafast", 22, 60) + [
-                                "-an", os.path.join(temp_chat_clips_dir, cfn)], self.ffmpeg_bin, self.log)
-                    chat_clip_names.insert(len(teaser_segments), cfn)
-                self.log(f"[ТГК] Заставка вставлена после хука (после {len(teaser_segments)} роликов).")
+                    # Пустой кусок чата ровно на длину интро с тем же размером и fps, что и видео чата,
+                    # чтобы concat -c copy не ломал синхронизацию чата после интро
+                    ch_w, ch_h_src, _, _, _ = probe_media(self.ffmpeg_bin, chat_video_path)
+                    ch_w, ch_h_src = ch_w or 340, ch_h_src or 550
+                    cfn = "chat_custom_intro.mkv"
+                    r_ci = ffmpeg_run(
+                        [self.ffmpeg_bin, "-y", "-f", "lavfi",
+                         "-i", f"color=c=black:s={ch_w}x{ch_h_src}:r=60:d={intro_dur:.4f}",
+                         "-vf", "format=yuv420p,setpts=PTS-STARTPTS"] +
+                        video_enc_args(self.ffmpeg_bin, "ultrafast", 22, 60) + [
+                         "-an", os.path.join(temp_chat_clips_dir, cfn)],
+                        self.ffmpeg_bin, self.log
+                    )
+                    if r_ci.returncode != 0:
+                        self.log("[ЧАТ] Не удалось собрать паузу чата под интро — чат отключён.")
+                        do_chat = False
+                    else:
+                        chat_clip_names.insert(len(teaser_segments), cfn)
+                self.log(f"[ИНТРО] Вставлено после хука (после {len(teaser_segments)} роликов), длина {intro_dur:.1f} с.")
 
             with open(temp_list, "w", encoding="utf-8") as f:
                 for name in clip_names: f.write(f"file '{name}'\n")
@@ -3152,9 +3389,13 @@ class UnifiedDotaStudioApp:
             inputs = ["-i", temp_concat_video]
             filter_chains = []
             cur_v = "0:v"
+            # На время интро скрываем чат и баннер, чтобы они не перекрывали само интро
+            intro_enable = ""
+            if do_tg_intro and intro_dur > 0:
+                intro_enable = f":enable='not(between(t,{teaser_total_s:.3f},{teaser_total_s + intro_dur:.3f}))'"
 
             if do_chat and os.path.exists(temp_concat_chat):
-                chat_idx = len(inputs) // 2
+                chat_idx = inputs.count("-i")
                 inputs.extend(["-i", temp_concat_chat])
                 try:
                     cx = int(self.cut_chat_x_entry.get()); cy = int(self.cut_chat_y_entry.get())
@@ -3163,7 +3404,7 @@ class UnifiedDotaStudioApp:
                     cx, cy, cw, ch_h = 35, 240, 340, 550
 
                 filter_chains.append(f"[{chat_idx}:v]scale={cw}:{ch_h}[chat_scaled]")
-                filter_chains.append(f"[{cur_v}][chat_scaled]overlay={cx}:{cy}[v_chat]")
+                filter_chains.append(f"[{cur_v}][chat_scaled]overlay={cx}:{cy}{intro_enable}[v_chat]")
                 cur_v = "v_chat"
 
             if do_overlay:
@@ -3176,24 +3417,24 @@ class UnifiedDotaStudioApp:
                     bx, by, bw, bh = 1580, 30, 290, 70
 
                 real_png = remove_fake_checkerboard_transparency(png_overlay, self.log)
-                logo_idx = len(inputs) // 2
+                logo_idx = inputs.count("-i")
                 inputs.extend(["-i", real_png])
 
                 target_w = int(bw * 1.5)
                 target_h = int(bh * 1.5)
                 cx_pt = bx + bw // 2
                 cy_pt = by + bh // 2
-                pos_x = max(0, min(1920 - target_w, cx_pt - target_w // 2))
-                pos_y = max(0, min(1080 - target_h, cy_pt - target_h // 2))
+                pos_x = max(0, min(vid_w - target_w, cx_pt - target_w // 2))
+                pos_y = max(0, min(vid_h - target_h, cy_pt - target_h // 2))
 
                 self.log(f"[ОВЕРЛЕЙ 1.5x] Баннер {bw}x{bh} -> Закрываем оверлеем {target_w}x{target_h} px в X={pos_x}, Y={pos_y}")
 
                 filter_chains.append(f"[{logo_idx}:v]scale={target_w}:{target_h}[logo]")
-                filter_chains.append(f"[{cur_v}][logo]overlay={pos_x}:{pos_y}[v_out]")
+                filter_chains.append(f"[{cur_v}][logo]overlay={pos_x}:{pos_y}{intro_enable}[v_out]")
                 cur_v = "v_out"
 
             if clean_audio_wav and os.path.exists(clean_audio_wav):
-                aud_idx = len(inputs) // 2
+                aud_idx = inputs.count("-i")
                 inputs.extend(["-i", clean_audio_wav])
                 audio_src = f"{aud_idx}:a:0"
             else:
@@ -3214,35 +3455,88 @@ class UnifiedDotaStudioApp:
 
             enc_flags = video_enc_args(self.ffmpeg_bin, "ultrafast", 22, 60)
 
-            # вставка рекламы в готовый ролик (без второго прохода кодирования)
-            if ad_cut_at_out is not None:
+            # вставка рекламы в готовый ролик (1 или несколько точек, один проход кодирования)
+            if ad_cut_points:
                 W, H, _, _, _ = probe_media(self.ffmpeg_bin, temp_concat_video)
                 W, H = W or 1920, H or 1080
-                ad_idx = len(inputs) // 2
+                ad_idx = inputs.count("-i")
                 inputs.extend(["-i", ad_cut_file])
                 if ad_cut_has_audio:
                     ad_a_idx = ad_idx
                 else:
-                    ad_a_idx = len(inputs) // 2
-                    inputs.extend(["-f", "lavfi", "-t", f"{(ad_cut_dur or 1.0):.3f}", "-i", "anullsrc=r=44100:cl=stereo"])
+                    ad_a_idx = inputs.count("-i")
+                    inputs.extend(["-f", "lavfi", "-t", f"{(ad_cut_dur or 1.0):.4f}", "-i", "anullsrc=r=44100:cl=stereo"])
 
-                filter_chains.append(f"[{cur_v}]fps=60,setsar=1,format=yuv420p,split=2[adt1][adt2]")
-                filter_chains.append(f"[adt1]trim=0:{ad_cut_at_out:.3f},setpts=PTS-STARTPTS[adp1]")
-                filter_chains.append(f"[adt2]trim=start={ad_cut_at_out:.3f},setpts=PTS-STARTPTS[adp2]")
-                filter_chains.append(
+                n_ads = len(ad_cut_points)
+                n_parts = n_ads + 1
+                v_splits = "".join(f"[adt{k}]" for k in range(n_parts))
+                filter_chains.append(f"[{cur_v}]fps=60,setsar=1,format=yuv420p,{_COLOR_VF},split={n_parts}{v_splits}")
+                for k in range(n_parts):
+                    if k == 0:
+                        t_expr = f"trim=0:{ad_cut_points[0]:.4f}"
+                    elif k == n_ads:
+                        t_expr = f"trim=start={ad_cut_points[-1]:.4f}"
+                    else:
+                        t_expr = f"trim=start={ad_cut_points[k - 1]:.4f}:end={ad_cut_points[k]:.4f}"
+                    filter_chains.append(f"[adt{k}]{t_expr},setpts=PTS-STARTPTS[adp{k}]")
+
+                ad_dur_safe = ad_cut_dur if (ad_cut_dur and ad_cut_dur > 0.05) else 0.0
+                ad_v_trim = f",trim=0:{ad_dur_safe:.4f}" if ad_dur_safe else ""
+                ad_v_base = (
                     f"[{ad_idx}:v]scale={W}:{H}:force_original_aspect_ratio=decrease,"
-                    f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=60,format=yuv420p[adv]"
+                    f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=60,format=yuv420p,{_COLOR_VF}"
+                    f"{ad_v_trim},setpts=PTS-STARTPTS"
                 )
-                filter_chains.append("[adp1][adv][adp2]concat=n=3:v=1:a=0[v_ad]")
+                if n_ads == 1:
+                    filter_chains.append(ad_v_base + "[adv0]")
+                else:
+                    adv_labels = "".join(f"[adv{k}]" for k in range(n_ads))
+                    filter_chains.append(ad_v_base + f",split={n_ads}{adv_labels}")
+
+                v_concat_in = "".join(f"[adp{k}][adv{k}]" for k in range(n_ads)) + f"[adp{n_ads}]"
+                filter_chains.append(f"{v_concat_in}concat=n={n_ads * 2 + 1}:v=1:a=0[v_ad]")
                 cur_v = "v_ad"
 
             if filter_chains:
-                if ad_cut_at_out is not None:
-                    filter_chains.append(f"[{audio_src}]{audio_filter},asplit=2[aat1][aat2]")
-                    filter_chains.append(f"[aat1]atrim=0:{ad_cut_at_out:.3f},asetpts=PTS-STARTPTS[apa1]")
-                    filter_chains.append(f"[aat2]atrim=start={ad_cut_at_out:.3f},asetpts=PTS-STARTPTS[apa2]")
-                    filter_chains.append(f"[{ad_a_idx}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[aada]")
-                    filter_chains.append("[apa1][aada][apa2]concat=n=3:v=0:a=1[a_out]")
+                if ad_cut_points:
+                    fmt = "aformat=sample_fmts=fltp:channel_layouts=stereo"
+                    ad_dur_safe = ad_cut_dur if (ad_cut_dur and ad_cut_dur > 0.05) else 0.0
+                    n_ads = len(ad_cut_points)
+                    n_parts = n_ads + 1
+                    a_splits = "".join(f"[aat{k}]" for k in range(n_parts))
+                    filter_chains.append(f"[{audio_src}]{audio_filter},{fmt},asplit={n_parts}{a_splits}")
+                    for k in range(n_parts):
+                        if k == 0:
+                            seg_d = ad_cut_points[0]
+                            filter_chains.append(
+                                f"[aat0]atrim=0:{seg_d:.4f},asetpts=PTS-STARTPTS,"
+                                f"apad=whole_dur={seg_d:.4f}[apa0]"
+                            )
+                        elif k == n_ads:
+                            filter_chains.append(
+                                f"[aat{k}]atrim=start={ad_cut_points[-1]:.4f},asetpts=PTS-STARTPTS[apa{k}]"
+                            )
+                        else:
+                            seg_d = max(0.05, ad_cut_points[k] - ad_cut_points[k - 1])
+                            filter_chains.append(
+                                f"[aat{k}]atrim=start={ad_cut_points[k - 1]:.4f}:end={ad_cut_points[k]:.4f},"
+                                f"asetpts=PTS-STARTPTS,apad=whole_dur={seg_d:.4f}[apa{k}]"
+                            )
+
+                    # звук рекламы подрезаем и добиваем тишиной ровно до длины её видео,
+                    # иначе после вставки всё съезжает
+                    vol_part = f",volume={ad_gain:.3f}" if abs(ad_gain - 1.0) > 0.08 else ""
+                    ad_a_base = f"[{ad_a_idx}:a]asetpts=PTS-STARTPTS,aresample=44100,{fmt}{vol_part}"
+                    if ad_dur_safe:
+                        ad_a_base += f",atrim=0:{ad_dur_safe:.4f},apad=whole_dur={ad_dur_safe:.4f}"
+                    if n_ads == 1:
+                        filter_chains.append(ad_a_base + "[aada0]")
+                    else:
+                        ada_labels = "".join(f"[aada{k}]" for k in range(n_ads))
+                        filter_chains.append(ad_a_base + f",asplit={n_ads}{ada_labels}")
+
+                    a_concat_in = "".join(f"[apa{k}][aada{k}]" for k in range(n_ads)) + f"[apa{n_ads}]"
+                    filter_chains.append(f"{a_concat_in}concat=n={n_ads * 2 + 1}:v=0:a=1[a_out]")
                 else:
                     filter_chains.append(f"[{audio_src}]{audio_filter}[a_out]")
                 cmd_final = [self.ffmpeg_bin, "-y"] + inputs + [
@@ -3269,7 +3563,7 @@ class UnifiedDotaStudioApp:
                     "-c:a", "aac", "-b:a", "192k",
                     "-shortest", output_path
                 ])
-                res_m = subprocess.run(cmd_mux, capture_output=True, text=True, errors="replace")
+                res_m = _run_tracked(cmd_mux)
                 if res_m.returncode != 0: raise RuntimeError(f"FFmpeg ошибка:\n{res_m.stderr[-300:]}")
 
             if not os.path.exists(output_path) or os.path.getsize(output_path) < 10000:
@@ -3278,10 +3572,10 @@ class UnifiedDotaStudioApp:
             # Генерация текстового файла с таймкодами и склейками
             report_file = os.path.splitext(output_path)[0] + "_таймкоды_и_склейки.txt"
             inserts = []
-            if do_tg_intro:
-                inserts.append((teaser_total_s, 4.0))
-            if ad_cut_at_out is not None:
-                ad_pos0 = ad_cut_at_out - (4.0 if (do_tg_intro and ad_cut_at_out >= teaser_total_s + 4.0) else 0.0)
+            if do_tg_intro and intro_dur > 0:
+                inserts.append((teaser_total_s, intro_dur))
+            for ad_pt in ad_cut_points:
+                ad_pos0 = ad_pt - (intro_dur if (do_tg_intro and ad_pt >= teaser_total_s + intro_dur) else 0.0)
                 inserts.append((max(0.0, ad_pos0), ad_cut_dur or 0.0))
             saved_report = generate_cuts_report(report_file, teaser_segments, all_story_segments,
                                                 output_path, inserts=inserts)
@@ -3295,6 +3589,8 @@ class UnifiedDotaStudioApp:
                 f"Ролик готов!\nХронометраж: {int(total_s//60)} мин ({int(total_s//3600)}ч {int((total_s%3600)//60)}м)\nФайл с таймкодами и склейками сохранен рядом с видео!"
             ))
 
+        except CancelledError:
+            self.log("[СИСТЕМА] Монтаж остановлен пользователем.")
         except Exception as e:
             err_msg = str(e)
             self.log(f"[ОШИБКА] {err_msg}")
@@ -3625,7 +3921,7 @@ class UnifiedDotaStudioApp:
                             "-i", vid, "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", temp_wav
                         ], capture_output=True)
 
-                        model = WhisperModel("base", device="auto", compute_type="int8", cpu_threads=4)
+                        model = get_whisper_model()
                         segments, _ = model.transcribe(temp_wav, language="ru", word_timestamps=True, vad_filter=True, beam_size=1)
 
                         for seg in segments:
@@ -3696,10 +3992,11 @@ class UnifiedDotaStudioApp:
                 ]
 
                 for idx, (st, en) in enumerate(all_final_segments):
+                    check_cancelled()
                     fn = f"react_{idx:04d}.mkv"
                     clip_path = os.path.join(temp_dir, fn)
                     cmd = [self.ffmpeg_bin, "-y", "-ss", str(st), "-to", str(en), "-i", vid] + slice_args + [clip_path]
-                    res = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+                    res = ffmpeg_run(cmd, self.ffmpeg_bin, self.log)
                     if res.returncode != 0 or not os.path.exists(clip_path) or os.path.getsize(clip_path) < 1024:
                         raise RuntimeError(f"Не удалось нарезать сцену #{idx+1} ({st:.1f}–{en:.1f} с): {res.stderr.strip()[-300:]}")
                     clip_names.append(fn)
@@ -3710,7 +4007,7 @@ class UnifiedDotaStudioApp:
                         cmd_c = [self.ffmpeg_bin, "-y", "-ss", str(st), "-to", str(en), "-i", chat_vid,
                                  "-vf", "setpts=PTS-STARTPTS"] + video_enc_args(self.ffmpeg_bin, "ultrafast", 22, 60) + [
                                  "-an", chat_path]
-                        res = subprocess.run(cmd_c, capture_output=True, text=True, errors="replace")
+                        res = ffmpeg_run(cmd_c, self.ffmpeg_bin, self.log)
                         if res.returncode != 0 or not os.path.exists(chat_path) or os.path.getsize(chat_path) < 1024:
                             self.log("[ЧАТ] Не удалось нарезать чат — накладывать не буду.")
                             do_chat = False
@@ -3793,7 +4090,7 @@ class UnifiedDotaStudioApp:
                         # MP4 с PCM-звуком читается не всеми плеерами и хуже грузится на площадки.
                         cmd_final.extend(["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", out])
 
-                res = subprocess.run(cmd_final, capture_output=True, text=True, errors="replace")
+                res = ffmpeg_run(cmd_final, self.ffmpeg_bin, self.log)
                 if res.returncode != 0 or not os.path.exists(out) or os.path.getsize(out) < 1024:
                     raise RuntimeError(f"Финальный рендер не удался: {res.stderr.strip()[-500:]}")
 
@@ -4063,7 +4360,14 @@ class UnifiedDotaStudioApp:
                     elif ad_cov:
                         self.log(f"[РЕКЛАМА] Ролик займёт {ad_cov:.0f}% кадра, вставка перед пиком.")
 
+                do_shorts_censor = self.shorts_censor_var.get() and WHISPER_AVAILABLE
+                shorts_sw_file = self.shorts_swears_entry.get().strip()
+                if do_shorts_censor and (not shorts_sw_file or not os.path.exists(shorts_sw_file)):
+                    self.log("[SHORTS] Словарь матов не найден — цензура пропущена.")
+                    do_shorts_censor = False
+
                 for idx, p in enumerate(chosen_peaks):
+                    check_cancelled()
                     start_s = max(0, p - int(short_dur * 0.35)); end_s = start_s + short_dur
                     out_name = os.path.join(out_dir, f"short_{idx+1:02d}.mp4")
                     if chroma:
@@ -4090,6 +4394,20 @@ class UnifiedDotaStudioApp:
                     res = ffmpeg_run(cmd, self.ffmpeg_bin, self.log)
                     if res.returncode != 0:
                         self.log(f"[ОШИБКА] {os.path.basename(out_name)}: {res.stderr.strip()[-300:]}")
+                        continue
+                    if do_shorts_censor:
+                        clean_wav, muted = self.mute_audio_data(out_name, shorts_sw_file)
+                        if clean_wav and os.path.exists(clean_wav):
+                            if muted > 0:
+                                tmp_m = out_name + ".muted.mp4"
+                                rm = _run_tracked([self.ffmpeg_bin, "-y", "-i", out_name, "-i", clean_wav,
+                                                   "-map", "0:v:0", "-map", "1:a:0",
+                                                   "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                                                   "-shortest", tmp_m])
+                                if rm.returncode == 0:
+                                    os.replace(tmp_m, out_name)
+                            try: os.remove(clean_wav)
+                            except: pass
 
                 self.root.after(0, lambda: messagebox.showinfo("Готово!", f"Shorts сохранены в:\n{out_dir}"))
             except Exception as e:
@@ -4224,7 +4542,9 @@ class UnifiedDotaStudioApp:
                 cmd = [self.ffmpeg_bin, "-y", "-i", vid, "-i", real_png, "-filter_complex", filter_complex_str,
                        "-map", "[v_out]", "-map", "0:a?"] + video_enc_args(self.ffmpeg_bin, "faster", 20, None) + [
                        "-c:a", "copy", out]
-                subprocess.run(cmd, capture_output=True)
+                res = ffmpeg_run(cmd, self.ffmpeg_bin, self.log)
+                if res.returncode != 0:
+                    raise RuntimeError(f"FFmpeg ошибка:\n{res.stderr.strip()[-300:]}")
                 self.log(f"[УСПЕХ] Готово: {out}")
                 self.root.after(0, lambda: messagebox.showinfo("Готово!", "Баннер закрыт!"))
             except Exception as e:
@@ -4253,13 +4573,25 @@ class UnifiedDotaStudioApp:
         t_box = ttk.LabelFrame(self.tab_ads, text=" 2. Тайминг вставки ", padding="8"); t_box.pack(fill=tk.X, pady=4)
         t_row = ttk.Frame(t_box); t_row.pack(fill=tk.X)
         ttk.Label(t_row, text="Вставить на:").pack(side=tk.LEFT)
-        self.ad_time_entry = ttk.Entry(t_row, width=12); self.ad_time_entry.insert(0, "01:00"); self.ad_time_entry.pack(side=tk.LEFT, padx=6)
-        ttk.Label(t_row, text="(мм:сс или чч:мм:сс)").pack(side=tk.LEFT)
-        ttk.Label(t_box, text="Ролик встанет на указанной секунде и растянет видео на свою длину. Всё одним проходом.",
+        self.ad_time_entry = ttk.Entry(t_row, width=14); self.ad_time_entry.insert(0, "01:00.000"); self.ad_time_entry.pack(side=tk.LEFT, padx=6)
+        self.ad_time_entry.bind("<KeyRelease>", self._update_ad_time_hint)
+        ttk.Label(t_row, text="(мм:сс.мс — можно «01:00,5» или «60.25»)").pack(side=tk.LEFT)
+        self.ad_time_hint = ttk.Label(t_row, text="", foreground="#00aa00")
+        self.ad_time_hint.pack(side=tk.LEFT, padx=(10, 0))
+        ttk.Label(t_box, text="Ролик встанет на указанной секунде и растянет видео на свою длину. Точность — до миллисекунд.",
                   font=("Arial", 8, "italic"), foreground="#00aa00").pack(anchor=tk.W, pady=(4, 0))
+        self._update_ad_time_hint()
 
         self.btn_run_ad = ttk.Button(self.tab_ads, text="📢 ВСТАВИТЬ РЕКЛАМУ", command=self.start_ad_insert)
         self.btn_run_ad.pack(fill=tk.X, pady=10, ipady=6)
+
+    def _update_ad_time_hint(self, event=None):
+        t = parse_time_str(self.ad_time_entry.get())
+        if t is None:
+            self.ad_time_hint.config(text="не разобрал формат", foreground="#cc5555")
+        else:
+            self.ad_time_hint.config(text=f"= {t:.3f} с", foreground="#00aa00")
+
 
     def browse_ad_src(self):
         fn = filedialog.askopenfilename(title="Выберите видео", filetypes=[("Видео", "*.mp4 *.mkv *.mov *.avi"), ("Все", "*.*")])
@@ -4297,7 +4629,7 @@ class UnifiedDotaStudioApp:
         if not ad or not os.path.exists(ad): messagebox.showerror("Ошибка", "Выберите рекламный ролик!"); return
         if not out: messagebox.showerror("Ошибка", "Укажите куда сохранить!"); return
         at = parse_time_str(self.ad_time_entry.get())
-        if at is None: messagebox.showerror("Ошибка", "Тайминг в формате 01:00 или 00:01:00"); return
+        if at is None: messagebox.showerror("Ошибка", "Тайминг в формате 01:00.5 или 60.5"); return
 
         out_dir = os.path.dirname(os.path.abspath(out))
         if out_dir: os.makedirs(out_dir, exist_ok=True)
@@ -4305,7 +4637,7 @@ class UnifiedDotaStudioApp:
         self.set_busy(True)
         def worker():
             try:
-                self.log(f"[РЕКЛАМА] Вставка на {format_time_hms(at)}...")
+                self.log(f"[РЕКЛАМА] Вставка на {format_time_ms(at)}...")
                 insert_ad_at(src, ad, at, out, self.ffmpeg_bin, log_callback=self.log)
                 ad_dur = probe_media(self.ffmpeg_bin, ad)[4] or 0.0
                 shift_chapters_file(src, out, at, ad_dur, self.log)
@@ -4449,7 +4781,7 @@ class UnifiedDotaStudioApp:
         threading.Thread(target=worker, daemon=True).start()
 
     # ---------------- УМНЫЙ ЦЕНЗОР WHISPER ----------------
-    def _deepseek_filter_swears(self, words, candidates, limit=400):
+    def _deepseek_filter_swears(self, words, candidates, limit=1000):
         """Просит DeepSeek отсеять слова, которые только похожи на мат.
         Возвращает отфильтрованный список индексов. Без ключа или при ошибке — исходный."""
         key = ((self.deepseek_key_entry.get().strip() if hasattr(self, "deepseek_key_entry") else "")
@@ -4464,7 +4796,7 @@ class UnifiedDotaStudioApp:
             self.log(f"[ЦЕНЗОР] Кандидатов больше {limit} — остальные проверю локально.")
 
         keep = set()
-        batch = 40
+        batch = 50
         for start in range(0, len(work), batch):
             chunk = work[start:start + batch]
             lines = []
@@ -4477,21 +4809,23 @@ class UnifiedDotaStudioApp:
                 lines.append(f"{n}) " + " ".join(parts))
 
             prompt = (
-                "Ниже куски речи стримера. В каждом есть слово в квадратных скобках.\n"
-                "Реши, является ли выделенное слово матом или грубым ругательством ИМЕННО В ЭТОМ контексте.\n"
-                "Обычные слова, в которых мат только чудится (мандарин, членство, лохматый, бляха, трахея), — не мат.\n"
-                "Ответь только номерами строк, где мат настоящий, через запятую. Если нигде — ответь NONE.\n\n"
+                "Ниже куски речи стримера Dota 2. В каждом есть слово в квадратных скобках.\n"
+                "Оставь ТОЛЬКО настоящий русский мат (корни хуй, пизд, еб/ёб, бля и их производные, а также пидор/пидар).\n"
+                "НЕ оставляй: обычные слова, где мат только чудится (мандарин, корабля, требует, плохой, членство), "
+                "игровые термины, а также мягкие и разговорные слова (жопа, хрен, хер, лох, урод, очко, дебил, дурак, сука, блин, чёрт).\n"
+                "Ответь СТРОГО одной строкой: только номера подходящих строк через запятую (например: 2, 5, 14). "
+                "Если настоящего мата нет — ответь NONE. Без пояснений.\n\n"
                 + "\n".join(lines)
             )
             try:
                 answer = deepseek_chat(prompt, key, max_tokens=300,
-                                       system="Ты редактор, который чистит мат в нарезках. Отличаешь мат от похожих слов.")
+                                       system="Ты редактор нарезок Dota 2. Оставляешь для цензуры только настоящий мат.")
             except Exception as e:
                 self.log(f"[ЦЕНЗОР] DeepSeek недоступен, оставляю локальную проверку: {e}")
                 return candidates
 
             text = (answer or "").upper()
-            found = {int(m.group()) for m in re.finditer(r"\d+", text)}
+            found = {int(m.group()) for m in re.finditer(r"\d+", text) if 1 <= int(m.group()) <= len(chunk)}
             if not found and "NONE" not in text:
                 keep.update(chunk)   # непонятный ответ — ничего не выкидываем
                 continue
@@ -4523,17 +4857,8 @@ class UnifiedDotaStudioApp:
             rate, audio_data = wavfile.read(temp_wav)
             total_duration_sec = len(audio_data) / float(rate)
 
-            has_cuda = False
-            try:
-                import torch
-                has_cuda = torch.cuda.is_available()
-            except: pass
-
-            device = "cuda" if has_cuda else "cpu"
-            compute_type = "float16" if has_cuda else "int8"
-
-            self.log(f"[ЦЕНЗОР] Запуск Whisper (модель: base, устройство: {device.upper()})...")
-            model = WhisperModel("base", device=device, compute_type=compute_type, cpu_threads=4)
+            self.log(f"[ЦЕНЗОР] Запуск Whisper (модель: {WHISPER_MODEL_NAME})...")
+            model = get_whisper_model()
 
             self.log(f"[ЦЕНЗОР] Распознавание речи ({int(total_duration_sec//60)} мин)...")
             segments, info = model.transcribe(temp_wav, language="ru", word_timestamps=True, vad_filter=True, beam_size=1)
@@ -4553,9 +4878,7 @@ class UnifiedDotaStudioApp:
 
             clean_audio = audio_data.copy()
             muted_count = 0
-            fade_len = int(0.005 * rate)
-            fade_out = np.linspace(1, 0, fade_len)
-            fade_in = np.linspace(0, 1, fade_len)
+            max_fade_len = int(0.015 * rate)
 
             for n, idx in enumerate(approved):
                 if n and n % 100 == 0:
@@ -4563,14 +4886,41 @@ class UnifiedDotaStudioApp:
                     self.log(f"[ЦЕНЗОР ПРОГРЕСС] {pct:.0f}% | Заглушено: {muted_count}")
 
                 txt, w_start, w_end = words[idx]
-                muted_count += 1
-                s_time = max(0.0, w_start - 0.05)
-                e_time = min(total_duration_sec, w_end + 0.05)
+                dur = w_end - w_start
+                # Whisper иногда растягивает таймкод слова после паузы на 1-2 с — прижимаем к концу
+                if dur > 0.75:
+                    w_start = w_end - 0.60
+                    dur = 0.60
+                elif dur < 0.04:
+                    mid = (w_start + w_end) * 0.5
+                    w_start, w_end = max(0.0, mid - 0.08), min(total_duration_sec, mid + 0.08)
+                    dur = w_end - w_start
+
+                # Не залезаем на соседние слова и оставляем короткий контур начала/конца,
+                # чтобы слово было зацензурено, но речь оставалась понятной
+                onset = min(0.04, dur * 0.15)
+                tail = min(0.02, dur * 0.08)
+                s_time = max(0.0, w_start + onset)
+                e_time = min(total_duration_sec, w_end - tail)
+                if idx > 0:
+                    s_time = max(s_time, words[idx - 1][2])
+                if idx + 1 < len(words):
+                    e_time = min(e_time, words[idx + 1][1])
+                if e_time - s_time < 0.04:
+                    s_time = max(0.0, w_start)
+                    e_time = min(total_duration_sec, w_end)
 
                 s_idx = int(s_time * rate)
                 e_idx = int(e_time * rate)
+                span = e_idx - s_idx
+                if span <= 4:
+                    continue
 
-                if e_idx - s_idx > fade_len * 2:
+                muted_count += 1
+                fade_len = min(max_fade_len, span // 3)
+                if fade_len > 0:
+                    fade_out = np.linspace(1.0, 0.0, fade_len)
+                    fade_in = np.linspace(0.0, 1.0, fade_len)
                     if len(clean_audio.shape) == 2:
                         clean_audio[s_idx : s_idx + fade_len, :] = (clean_audio[s_idx : s_idx + fade_len, :].T * fade_out).T
                         clean_audio[s_idx + fade_len : e_idx - fade_len, :] = 0
@@ -4579,6 +4929,8 @@ class UnifiedDotaStudioApp:
                         clean_audio[s_idx : s_idx + fade_len] = clean_audio[s_idx : s_idx + fade_len] * fade_out
                         clean_audio[s_idx + fade_len : e_idx - fade_len] = 0
                         clean_audio[e_idx - fade_len : e_idx] = clean_audio[e_idx - fade_len : e_idx] * fade_in
+                else:
+                    clean_audio[s_idx:e_idx] = 0
 
             self.log(f"[ЦЕНЗОР УСПЕХ] Анализ завершен! Заглушено матов: {muted_count}")
             wavfile.write(out_clean_wav, rate, clean_audio)
@@ -4759,13 +5111,23 @@ class UnifiedDotaStudioApp:
         self.log(f"[КАЛИБРОВКА БАННЕРА] Сохранены координаты: X={fx}, Y={fy}, W={fw}, H={fh} (Размер оверлея 1.5x: {int(fw*1.5)}x{int(fh*1.5)} px)")
         messagebox.showinfo("Готово!", f"Позиция баннера сохранена:\nX={fx}, Y={fy}, W={fw}, H={fh}\nКартинка закроет его с увеличением 1.5x ({int(fw*1.5)}x{int(fh*1.5)} px)")
 
+    def stop_current_task(self):
+        self.log("[СИСТЕМА] Запрошена остановка задачи...")
+        request_cancel()
+        if hasattr(self, "btn_stop"):
+            self.btn_stop.config(state=tk.DISABLED)
+
     def set_busy(self, busy=True):
         if busy:
+            reset_cancel()
             self.btn_run_cutter.config(state=tk.DISABLED); self.btn_run_react.config(state=tk.DISABLED)
             self.btn_run_censor_only.config(state=tk.DISABLED); self.btn_run_single_overlay.config(state=tk.DISABLED)
             self.btn_run_clips.config(state=tk.DISABLED); self.btn_run_shorts.config(state=tk.DISABLED)
             if hasattr(self, "btn_run_ad"): self.btn_run_ad.config(state=tk.DISABLED)
             if hasattr(self, "btn_run_desc"): self.btn_run_desc.config(state=tk.DISABLED)
+            if hasattr(self, "btn_plan_cutter"): self.btn_plan_cutter.config(state=tk.DISABLED)
+            if hasattr(self, "btn_detect_maps"): self.btn_detect_maps.config(state=tk.DISABLED)
+            if hasattr(self, "btn_stop"): self.btn_stop.config(state=tk.NORMAL)
             self.progress_bar.start(10)
             self._set_keep_awake(True)
         else:
@@ -4773,6 +5135,9 @@ class UnifiedDotaStudioApp:
             self.btn_run_censor_only.config(state=tk.NORMAL); self.btn_run_single_overlay.config(state=tk.NORMAL)
             if hasattr(self, "btn_run_ad"): self.btn_run_ad.config(state=tk.NORMAL)
             if hasattr(self, "btn_run_desc"): self.btn_run_desc.config(state=tk.NORMAL)
+            if hasattr(self, "btn_plan_cutter"): self.btn_plan_cutter.config(state=tk.NORMAL)
+            if hasattr(self, "btn_detect_maps"): self.btn_detect_maps.config(state=tk.NORMAL)
+            if hasattr(self, "btn_stop"): self.btn_stop.config(state=tk.DISABLED)
             self.btn_run_clips.config(state=tk.NORMAL); self.btn_run_shorts.config(state=tk.NORMAL)
             self.progress_bar.stop()
             self._set_keep_awake(False)

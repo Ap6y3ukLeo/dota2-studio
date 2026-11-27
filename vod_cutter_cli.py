@@ -414,7 +414,7 @@ def _apply_overrides(core, cfg, args, errors, warns):
         ("intro", "keep_intro"),
         ("outro", "keep_outro"),
         ("smooth", "smooth_cuts"),
-        ("tg_intro", "tg_intro"),
+        ("custom_intro", "custom_intro"),
     ]
     for arg_name, cfg_key in flag_map:
         value = getattr(args, arg_name, None)
@@ -473,21 +473,22 @@ def _apply_overrides(core, cfg, args, errors, warns):
         if args.overlay is None:
             cfg["use_overlay"] = True
 
-    # реклама в монтаже
+    # реклама в монтаже (поддерживаются несколько таймингов через запятую)
     if args.ad_file:
         cfg["ad_cut_on"] = True
         cfg["ad_cut_file"] = args.ad_file
         if args.ad_at:
-            if _parse_time(core, args.ad_at) is None:
-                errors.append(f"не разобрал --ad-at «{args.ad_at}», нужно 01:00")
+            parts = [p.strip() for p in str(args.ad_at).split(",") if p.strip()]
+            if not parts or any(_parse_time(core, p) is None for p in parts):
+                errors.append(f"не разобрал --ad-at «{args.ad_at}», нужно 01:00 или 01:00, 25:00")
             else:
                 cfg["ad_cut_time"] = args.ad_at
 
-    # заставка ТГК
-    if args.tg_avatar:
-        cfg["tg_avatar"] = args.tg_avatar
-    if args.tg_link:
-        cfg["tg_link"] = args.tg_link
+    # своё интро
+    if args.custom_intro_file:
+        cfg["custom_intro_file"] = args.custom_intro_file
+        if args.custom_intro is None:
+            cfg["custom_intro"] = True
 
     if args.audio_delay is not None:
         cfg["audio_delay"] = str(args.audio_delay)
@@ -527,16 +528,17 @@ def _validate(core, cfg, inp, out, chat, ff, errors, warns):
         if png and not os.path.isfile(png):
             errors.append(f"PNG для оверлея не найден: {png}")
 
-    if bool(cfg.get("tg_intro")):
-        av = str(cfg.get("tg_avatar", "") or "")
-        if not av or not os.path.isfile(av):
-            errors.append(f"аватарка для заставки ТГК не найдена: {av}")
+    if bool(cfg.get("custom_intro")):
+        ci = str(cfg.get("custom_intro_file", "") or "")
+        if not ci or not os.path.isfile(ci):
+            errors.append(f"файл своего интро не найден: {ci}")
 
     if bool(cfg.get("ad_cut_on")):
         ad = str(cfg.get("ad_cut_file", "") or "")
         if not ad or not os.path.isfile(ad):
             errors.append(f"рекламный ролик не найден: {ad}")
-        if _parse_time(core, cfg.get("ad_cut_time", "01:00")) is None:
+        ad_parts = [p.strip() for p in str(cfg.get("ad_cut_time", "01:00")).split(",") if p.strip()]
+        if not ad_parts or any(_parse_time(core, p) is None for p in ad_parts):
             errors.append("время вставки рекламы не разбирается (ad_cut_time)")
 
     maps = _maps_from_config(core, cfg)
@@ -579,7 +581,7 @@ def _plan_dict(core, cfg, inp, out, chat, ff):
         },
         "ad": {"on": bool(cfg.get("ad_cut_on")), "file": cfg.get("ad_cut_file"),
                "at": cfg.get("ad_cut_time")},
-        "tg_intro": bool(cfg.get("tg_intro")),
+        "custom_intro": {"on": bool(cfg.get("custom_intro")), "file": cfg.get("custom_intro_file")},
         "media": {"duration_sec": dur, "width": w, "height": h, "fps": fps},
         "ffmpeg": ff,
         "qsv": bool(getattr(core, "use_qsv")(ff)) if ff else False,
@@ -620,8 +622,9 @@ def _print_plan(plan, warns):
         f"сглаживание={'да' if o['smooth'] else 'нет'}",
     ]))
     ad = plan["ad"]
+    ci = plan["custom_intro"]
     print(f"Реклама:   {'да, ' + str(ad['file']) + ' на ' + str(ad['at']) if ad['on'] else 'нет'}"
-          f" | ТГК: {'да' if plan['tg_intro'] else 'нет'}")
+          f" | Своё интро: {'да' if ci['on'] else 'нет'}")
     print(f"ffmpeg:    {plan['ffmpeg']} | QSV: {'да' if plan['qsv'] else 'нет'}")
     for w in warns:
         print(f"[WARN] {w}")
@@ -859,11 +862,10 @@ def build_parser():
     m.add_argument("--overlay-file", help="PNG для оверлея")
     m.add_argument("--draft", metavar="MIN,MIN,...", help="длительность драфта по картам: 9,9,9,1.5,1.5")
     m.add_argument("--ad-file", help="рекламный ролик для вставки во время монтажа")
-    m.add_argument("--ad-at", metavar="MM:SS", help="когда вставлять рекламу (по умолчанию 01:00)")
-    m.add_argument("--tg-intro", action=argparse.BooleanOptionalAction, default=None,
-                   help="заставка с аватаркой ТГК")
-    m.add_argument("--tg-avatar", help="PNG аватарки для заставки")
-    m.add_argument("--tg-link", help="ссылка на канал для заставки")
+    m.add_argument("--ad-at", metavar="MM:SS[,MM:SS]", help="когда вставлять рекламу (один или несколько через запятую)")
+    m.add_argument("--custom-intro", action=argparse.BooleanOptionalAction, default=None,
+                   help="вставлять своё видео-интро после хука")
+    m.add_argument("--custom-intro-file", help="видеофайл своего интро")
     m.add_argument("--audio-delay", help="сдвиг звука в мс")
     m.add_argument("--config", help="путь к studio_config.json (профиль настроек)")
     m.add_argument("--dry-run", action="store_true", help="только проверить и показать план")
