@@ -174,11 +174,14 @@ def video_enc_args(ffmpeg_bin, preset="ultrafast", crf=22, fps=60):
 
 def swap_to_cpu(cmd):
     """Переписывает команду ffmpeg с h264_qsv на libx264 — для повторной попытки без GPU."""
+    has_bitrate = "-b:v" in cmd
     out, i = [], 0
     while i < len(cmd):
         if cmd[i] == "-c:v" and i + 1 < len(cmd) and cmd[i + 1] == "h264_qsv":
             out += ["-c:v", "libx264", "-preset", "ultrafast",
-                    "-tune", "fastdecode", "-threads", "0", "-crf", "22"]
+                    "-tune", "fastdecode", "-threads", "0"]
+            if not has_bitrate:
+                out += ["-crf", "22"]
             i += 2
             while i < len(cmd) and cmd[i] in ("-preset", "-global_quality", "-look_ahead"):
                 i += 2
@@ -247,6 +250,126 @@ def ffmpeg_run(cmd, ffmpeg_bin, log=None):
             log("[СИСТЕМА] QSV не смог закодировать — повторяю на CPU (libx264)...")
         r = _run_tracked(swap_to_cpu(cmd))
     return r
+
+TG_FULL_LIMITS = {
+    "2 ГБ": int(1.95 * 1024 ** 3),
+    "4 ГБ (Premium)": int(3.90 * 1024 ** 3),
+    "Не резать": None,
+    "Без сжатия": None,  # совместимость со старым конфигом
+}
+
+def split_video_copy_by_limit(ffmpeg_bin, src_path, out_prefix, total_dur, limit_bytes, log=None):
+    """Режет видео на равные части через -c copy без потери качества, чтобы каждая влезла в limit_bytes."""
+    _log = log or (lambda _m: None)
+    cur_size = os.path.getsize(src_path)
+    safe_lim = max(1, int(limit_bytes * 0.94))
+    n_parts = max(2, (cur_size + safe_lim - 1) // safe_lim)
+
+    for attempt in range(3):
+        part_dur = total_dur / n_parts
+        part_files = []
+        ok = True
+        oversized = False
+        for i in range(n_parts):
+            check_cancelled()
+            p_out = f"{out_prefix}_часть{i + 1}.mp4"
+            p_start = i * part_dur
+            cmd = [ffmpeg_bin, "-y", "-ss", f"{p_start:.3f}", "-i", src_path]
+            if i < n_parts - 1:
+                cmd += ["-t", f"{part_dur:.3f}"]
+            cmd += ["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+                    "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", p_out]
+            res = _run_tracked(cmd)
+            if res.returncode != 0 or not os.path.exists(p_out) or os.path.getsize(p_out) < 10000:
+                ok = False
+                _log(f"[ТГ-ФУЛЛ] Ошибка нарезки части {i + 1}: {ffmpeg_reason(res.stderr)}")
+                break
+            part_files.append(p_out)
+            if os.path.getsize(p_out) > limit_bytes:
+                oversized = True
+
+        if ok and not oversized:
+            return part_files
+        # Если из-за скачка битрейта какая-то часть чуть больше лимита — увеличиваем число частей и перерезаем
+        for pf in part_files:
+            try:
+                os.remove(pf)
+            except Exception:
+                pass
+        if not ok:
+            return []
+        n_parts += 1
+        _log(f"[ТГ-ФУЛЛ] Одна из частей вышла больше лимита — делю на {n_parts} ч...")
+
+    return []
+
+def export_full_maps_for_telegram(ffmpeg_bin, input_path, output_path, parsed_maps_info,
+                                  limit_label="2 ГБ", log=None):
+    """Вырезает полные катки без цензуры для Telegram (-c copy; при превышении лимита — режет на части без потери качества)."""
+    _log = log or (lambda _m: None)
+    limit_bytes = TG_FULL_LIMITS.get(limit_label, TG_FULL_LIMITS["2 ГБ"])
+    base_no_ext = os.path.splitext(output_path)[0]
+    saved = []
+
+    for map_num, m_start, m_end_c, raw_dur in parsed_maps_info:
+        check_cancelled()
+        out_prefix = f"{base_no_ext}_ТГ_карта{map_num}_фулл"
+        tg_out = f"{out_prefix}.mp4"
+        _log(f"[ТГ-ФУЛЛ] Карта {map_num}: вырезаю целиком без цензуры ({int(raw_dur // 60)} мин)...")
+
+        cmd_copy = [
+            ffmpeg_bin, "-y",
+            "-ss", f"{m_start:.3f}",
+            "-i", input_path,
+            "-t", f"{raw_dur:.3f}",
+            "-map", "0:v:0", "-map", "0:a:0?",
+            "-c", "copy",
+            "-avoid_negative_ts", "make_zero",
+            "-movflags", "+faststart",
+            tg_out,
+        ]
+        res = _run_tracked(cmd_copy)
+        copy_ok = (res.returncode == 0 and os.path.exists(tg_out) and os.path.getsize(tg_out) > 10000)
+
+        if not copy_ok:
+            _log(f"[ТГ-ФУЛЛ] Карта {map_num}: копирование потока не подошло — перепаковываю в MP4...")
+            cmd_enc = [
+                ffmpeg_bin, "-y",
+                "-ss", f"{m_start:.3f}",
+                "-i", input_path,
+                "-t", f"{raw_dur:.3f}",
+                "-map", "0:v:0", "-map", "0:a:0?",
+                *video_enc_args(ffmpeg_bin, preset="veryfast", crf=22, fps=None),
+                "-c:a", "aac", "-b:a", "192k", "-ac", "2",
+                "-movflags", "+faststart",
+                tg_out,
+            ]
+            res_enc = ffmpeg_run(cmd_enc, ffmpeg_bin, log=_log)
+            if res_enc.returncode != 0 or not os.path.exists(tg_out) or os.path.getsize(tg_out) < 10000:
+                _log(f"[ТГ-ФУЛЛ] Ошибка экспорта карты {map_num}: {ffmpeg_reason(res_enc.stderr)}")
+                continue
+
+        sz = os.path.getsize(tg_out)
+        if limit_bytes is None or sz <= limit_bytes:
+            _log(f"[ТГ-ФУЛЛ] Карта {map_num} готова без потери качества: {os.path.basename(tg_out)} ({sz / (1024 * 1024):.0f} МБ)")
+            saved.append(tg_out)
+            continue
+
+        _log(f"[ТГ-ФУЛЛ] Карта {map_num} весит {sz / (1024 ** 3):.2f} ГБ (> {limit_bytes / (1024 ** 3):.2f} ГБ) — режу на части без потери качества...")
+        parts = split_video_copy_by_limit(ffmpeg_bin, tg_out, out_prefix, raw_dur, limit_bytes, log=_log)
+        if parts:
+            try:
+                os.remove(tg_out)
+            except Exception:
+                pass
+            for pf in parts:
+                _log(f"[ТГ-ФУЛЛ] Сохранена часть: {os.path.basename(pf)} ({os.path.getsize(pf) / (1024 * 1024):.0f} МБ)")
+            saved.extend(parts)
+        else:
+            _log(f"[ТГ-ФУЛЛ] Не удалось разрезать карту {map_num}, оставлен исходный файл: {os.path.basename(tg_out)}")
+            saved.append(tg_out)
+
+    return saved
 
 def ad_probe(ffmpeg_bin, ad_path):
     """(доля кадра под роликом, доля зелёного фона, длительность) — чтобы выбрать способ вставки."""
@@ -581,32 +704,56 @@ def format_time_hms(seconds):
         return f"{h:02d}:{m:02d}:{s:02d}"
     return f"{m:02d}:{s:02d}"
 
-def detect_fonbet_box_single_frame(frame):
-    if frame is None:
+def detect_fonbet_box_single_frame(frame, full_w=None, full_h=None):
+    """Ищет красную плашку букмекера (Fonbet и аналоги) на кадре/вырезке.
+    Устойчива к разрешению (720p/1080p/1440p), учитывает прямоугольность и белый текст на красном."""
+    if frame is None or frame.size == 0:
         return None
+    fh, fw = frame.shape[:2]
+    ref_w = int(full_w or fw)
+    ref_h = int(full_h or fh)
+
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    mask1 = cv2.inRange(hsv, np.array([0, 75, 65]), np.array([16, 255, 255]))
-    mask2 = cv2.inRange(hsv, np.array([160, 75, 65]), np.array([180, 255, 255]))
+    mask1 = cv2.inRange(hsv, np.array([0, 80, 60]), np.array([14, 255, 255]))
+    mask2 = cv2.inRange(hsv, np.array([162, 80, 60]), np.array([180, 255, 255]))
     red_mask = cv2.bitwise_or(mask1, mask2)
 
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 9))
+    # Белый текст/логотип внутри красной плашки (отличает баннер от сплошных красных эффектов)
+    white_mask = cv2.inRange(hsv, np.array([0, 0, 180]), np.array([180, 65, 255]))
+
+    kw = max(11, int(ref_w * 0.013)) | 1
+    kh = max(5, int(ref_h * 0.008)) | 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kw, kh))
     closed = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, kernel)
+    closed = cv2.morphologyEx(closed, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 3)))
     contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
+    min_w, max_w = max(48, int(ref_w * 0.045)), int(ref_w * 0.38)
+    min_h, max_h = max(14, int(ref_h * 0.016)), int(ref_h * 0.16)
+
     best_box = None
-    max_score = 0
+    max_score = 0.0
     for cnt in contours:
         x, y, w, h = cv2.boundingRect(cnt)
-        if (90 <= w <= 650) and (20 <= h <= 180):
-            aspect = w / float(h)
-            if 1.8 <= aspect <= 7.0:
-                roi = red_mask[y:y+h, x:x+w]
-                density = cv2.countNonZero(roi) / float(w * h)
-                if density > 0.18:
-                    score = (w * h) * density
-                    if score > max_score:
-                        max_score = score
-                        best_box = (x, y, w, h)
+        if not (min_w <= w <= max_w and min_h <= h <= max_h):
+            continue
+        aspect = w / float(h)
+        if not (1.6 <= aspect <= 8.0):
+            continue
+        area = float(w * h)
+        extent = cv2.contourArea(cnt) / area
+        if extent < 0.42:
+            continue
+        red_d = cv2.countNonZero(red_mask[y:y + h, x:x + w]) / area
+        if red_d < 0.18:
+            continue
+        white_d = cv2.countNonZero(white_mask[y:y + h, x:x + w]) / area
+        # Бонус за наличие белого текста на красном фоне (характерно для FONBET)
+        text_factor = (1.0 + 3.0 * min(white_d, 0.35)) if white_d >= 0.02 else 0.55
+        score = area * red_d * extent * text_factor
+        if score > max_score:
+            max_score = score
+            best_box = (x, y, w, h)
     return best_box
 
 def detect_dota_kills(video_path, start_sec, end_sec, logger=None):
@@ -795,11 +942,12 @@ def transcribe_speech_intervals(video_path, windows, logger=None):
             try: os.remove(tmp_wav)
             except: pass
 
-    # Сортируем слова по времени до склейки в фразы: окна тизера и карт идут не по порядку
+    # Сортируем слова по времени до склейки в фразы: окна тизера и карт идут не по порядку.
+    # Пауза < 1.5 с держит единую мысль целиком (вдох/взгляд на карту не рвёт фразу).
     all_words.sort(key=lambda x: (x[0], x[1]))
     phrases = []
     for a, b in all_words:
-        if phrases and a - phrases[-1][1] < 1.0:
+        if phrases and a - phrases[-1][1] < 1.5:
             phrases[-1][1] = max(phrases[-1][1], b)
         else:
             phrases.append([a, b])
@@ -1284,43 +1432,293 @@ def _ff_path(p):
     """Путь для фильтра ffmpeg: прямые слэши и экранированное двоеточие диска."""
     return "'" + os.path.abspath(p).replace("\\", "/").replace(":", r"\:") + "'"
 
-def detect_banner_box(ffmpeg_bin, path, frames=(0.2, 0.5, 0.8)):
-    """Плашка букмекера в правом верхнем или нижнем углу.
-    Возвращает (box, чисто_ли_найдена). Координаты исходника."""
+def detect_banner_box(ffmpeg_bin, path, frames=(0.08, 0.20, 0.35, 0.50, 0.65, 0.80, 0.92)):
+    """Ищет статичную плашку букмекера (Fonbet) во всех 4 углах кадра через медианный кадр.
+    Движущаяся игра и красные спеллы усредняются, а статичный оверлей OBS остаётся чётким.
+    Возвращает (box, подтверждён_ли_по_кадрам). Координаты исходника."""
     if not CV2_AVAILABLE or not os.path.exists(path):
         return None, False
-    best = None
+    samples = []
     cap = None
     try:
         cap = cv2.VideoCapture(path)
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         for f in frames:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(total * f))
+            if total > 0:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, min(total - 1, max(0, int(total * f))))
             ok, frame = cap.read()
-            if not ok or frame is None:
-                continue
-            H, W = frame.shape[:2]
-            for fx, fy, fw, fh in ((0.78, 0.015, 0.20, 0.09), (0.74, 0.70, 0.24, 0.12)):
-                x, y, w, h = int(W * fx), int(H * fy), int(W * fw), int(H * fh)
-                box = detect_fonbet_box_single_frame(frame[y:y + h, x:x + w])
-                if not box:
-                    continue
-                bx, by, bw, bh = box
-                # если «плашкой» оказался весь угол — фон тоже красный, точных границ нет
-                if bw * bh < w * h * 0.7:
-                    return (x + bx, y + by, bw, bh), True
-                if best is None:
-                    best = (x + bx, y + by, bw, bh)
+            if ok and frame is not None and frame.size > 0:
+                samples.append(frame)
     except Exception:
         pass
     finally:
         if cap is not None:
             cap.release()
-    return best, False
+
+    if not samples:
+        return None, False
+
+    H, W = samples[0].shape[:2]
+    # Временная медиана по 7 кадрам убирает все движущиеся эффекты игры и оставляет только статичный HUD/баннер
+    med = np.median(np.stack(samples, axis=0), axis=0).astype(np.uint8) if len(samples) >= 3 else samples[0]
+
+    # Проверяем все 4 угловых зоны (приоритет: правый верх, правый низ, левый верх, левый низ)
+    zones = (
+        (0.66, 0.00, 0.34, 0.22),
+        (0.64, 0.64, 0.36, 0.36),
+        (0.00, 0.00, 0.34, 0.22),
+        (0.00, 0.64, 0.36, 0.36),
+    )
+
+    def _red_density(roi_bgr):
+        hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
+        m1 = cv2.inRange(hsv, np.array([0, 80, 60]), np.array([14, 255, 255]))
+        m2 = cv2.inRange(hsv, np.array([162, 80, 60]), np.array([180, 255, 255]))
+        return cv2.countNonZero(cv2.bitwise_or(m1, m2)) / float(max(1, roi_bgr.shape[0] * roi_bgr.shape[1]))
+
+    best_clean = None
+    best_clean_score = 0.0
+    fallback = None
+
+    for fx, fy, fw, fh in zones:
+        x, y, w, h = int(W * fx), int(H * fy), int(W * fw), int(H * fh)
+        box = detect_fonbet_box_single_frame(med[y:y + h, x:x + w], full_w=W, full_h=H)
+        if not box:
+            continue
+        bx, by, bw, bh = box
+        gx, gy = x + bx, y + by
+        if bw * bh >= w * h * 0.72:
+            if fallback is None:
+                fallback = (gx, gy, bw, bh)
+            continue
+
+        # Проверяем стабильность по отдельным кадрам: настоящий баннер есть минимум на половине кадров
+        med_roi = med[gy:gy + bh, gx:gx + bw].astype(np.float32)
+        hits = 0
+        for fr in samples:
+            roi = fr[gy:gy + bh, gx:gx + bw]
+            if roi.shape[:2] != (bh, bw):
+                continue
+            rd = _red_density(roi)
+            mad = float(np.mean(np.abs(roi.astype(np.float32) - med_roi)))
+            if rd >= 0.16 and mad < 38.0:
+                hits += 1
+
+        need_hits = max(1, (len(samples) + 1) // 2)
+        if hits >= need_hits:
+            sc = (hits / float(len(samples))) * (bw * bh)
+            if sc > best_clean_score:
+                best_clean_score = sc
+                best_clean = (gx, gy, bw, bh)
+        elif fallback is None:
+            fallback = (gx, gy, bw, bh)
+
+    if best_clean is not None:
+        return best_clean, True
+    return fallback, False
+
+CLIP_TITLE_ANIMS = [
+    "Слайд справа (Ease-Out)",
+    "Упругий вылет (Bounce)",
+    "Выезд сверху (Drop-In)",
+]
+
+def _rounded_rect_mask(h, w, x0, y0, rw, rh, r):
+    """Бинарная маска скруглённого прямоугольника (используется в 2x supersampling для идеального сглаживания)."""
+    mask = np.zeros((h, w), dtype=np.uint8)
+    r = max(1, min(int(r), rw // 2, rh // 2))
+    x1, y1 = x0 + rw, y0 + rh
+    cv2.rectangle(mask, (x0 + r, y0), (x1 - r, y1), 255, -1)
+    cv2.rectangle(mask, (x0, y0 + r), (x1, y1 - r), 255, -1)
+    cv2.circle(mask, (x0 + r, y0 + r), r, 255, -1)
+    cv2.circle(mask, (x1 - r, y0 + r), r, 255, -1)
+    cv2.circle(mask, (x0 + r, y1 - r), r, 255, -1)
+    cv2.circle(mask, (x1 - r, y1 - r), r, 255, -1)
+    return mask
+
+def _make_liquid_glass_card_png(out_png, card_w, card_h, margin, pill_x, pill_y, pill_w, pill_h):
+    """Генерирует RGBA PNG карточки в стиле Apple Liquid Glass (2x сглаживание):
+    мягкая тень, дымчатое полупрозрачное стекло, верхний блик, светящаяся стеклянная кромка и капсула бейджа."""
+    if not CV2_AVAILABLE:
+        return False
+    S = 2
+    W2, H2 = card_w * S, card_h * S
+    m = margin * S
+    iw, ih = W2 - m * 2, H2 - m * 2
+    rad = max(18, int(min(iw, ih) * 0.24))
+
+    canvas = np.zeros((H2, W2, 4), dtype=np.float32)
+
+    # 1. Мягкая парящая тень под стеклом
+    sh_mask = _rounded_rect_mask(H2, W2, m, min(H2 - ih - 2, m + 10), iw, ih, rad)
+    sh_blur = cv2.GaussianBlur(sh_mask.astype(np.float32) / 255.0, (0, 0), 16.0)
+    canvas[:, :, 3] = np.clip(sh_blur * 125.0, 0, 255)
+
+    # 2. Основное тело дымчатого стекла (полупрозрачный глубокий графит)
+    body_mask = _rounded_rect_mask(H2, W2, m, m, iw, ih, rad).astype(np.float32) / 255.0
+    yy = np.linspace(0.0, 1.0, H2, dtype=np.float32)[:, None]
+    xx = np.linspace(0.0, 1.0, W2, dtype=np.float32)[None, :]
+
+    # Лёгкий перелив стекла: прохладный верх -> глубокий графит -> еле заметный циановый отблеск снизу справа
+    b_ch = 34.0 + 18.0 * (1.0 - yy) + 14.0 * xx * yy
+    g_ch = 24.0 + 14.0 * (1.0 - yy) + 10.0 * xx * yy
+    r_ch = 18.0 + 10.0 * (1.0 - yy)
+    glass_a = 172.0 + 18.0 * (1.0 - yy)  # ~67-74% непрозрачности — читаемо на любом фоне, но видно стекло
+
+    # 3. Верхний зеркальный блик Liquid Glass (верхние 46% карточки)
+    rel_y = np.clip((np.arange(H2, dtype=np.float32)[:, None] - m) / float(max(1, ih)), 0.0, 1.0)
+    sheen = np.clip(1.0 - rel_y / 0.48, 0.0, 1.0) ** 1.8
+    # Плавная «линза» по горизонтали
+    rel_x = np.clip((np.arange(W2, dtype=np.float32)[None, :] - m) / float(max(1, iw)), 0.0, 1.0)
+    sheen = sheen * (0.65 + 0.35 * (1.0 - np.abs(rel_x - 0.35)))
+    b_ch = np.clip(b_ch + sheen * 115.0, 0, 255)
+    g_ch = np.clip(g_ch + sheen * 110.0, 0, 255)
+    r_ch = np.clip(r_ch + sheen * 105.0, 0, 255)
+    glass_a = np.clip(glass_a + sheen * 32.0, 0, 235)
+
+    # Композитинг тела стекла поверх тени
+    a_fg = (glass_a / 255.0) * body_mask
+    a_bg = canvas[:, :, 3] / 255.0
+    a_out = a_fg + a_bg * (1.0 - a_fg)
+    safe_a = np.maximum(a_out, 1e-5)
+    for c, val in enumerate((b_ch, g_ch, r_ch)):
+        canvas[:, :, c] = (val * a_fg + canvas[:, :, c] * a_bg * (1.0 - a_fg)) / safe_a
+    canvas[:, :, 3] = a_out * 255.0
+
+    # 4. Светящаяся стеклянная кромка (rim light: ярче сверху/слева, тоньше и мягче снизу/справа)
+    inner_mask = _rounded_rect_mask(H2, W2, m + 3, m + 3, iw - 6, ih - 6, max(4, rad - 3)).astype(np.float32) / 255.0
+    rim = np.clip(body_mask - inner_mask, 0.0, 1.0)
+    rim_bright = 0.42 + 0.58 * np.clip(1.0 - rel_y * 0.85 - rel_x * 0.25, 0.0, 1.0)
+    rim_a = rim * rim_bright * 0.82
+    a_bg = canvas[:, :, 3] / 255.0
+    a_out = rim_a + a_bg * (1.0 - rim_a)
+    safe_a = np.maximum(a_out, 1e-5)
+    for c, col in enumerate((255.0, 250.0, 245.0)):
+        canvas[:, :, c] = (col * rim_a + canvas[:, :, c] * a_bg * (1.0 - rim_a)) / safe_a
+    canvas[:, :, 3] = a_out * 255.0
+
+    # 5. Внутренняя матовая стеклянная капсула для «КЛИП #01»
+    px, py, pw, ph = pill_x * S, pill_y * S, pill_w * S, pill_h * S
+    pr = ph // 2
+    p_mask = _rounded_rect_mask(H2, W2, px, py, pw, ph, pr).astype(np.float32) / 255.0
+    p_in = _rounded_rect_mask(H2, W2, px + 2, py + 2, pw - 4, ph - 4, max(2, pr - 2)).astype(np.float32) / 255.0
+    p_rim = np.clip(p_mask - p_in, 0.0, 1.0)
+
+    pa = p_mask * 0.20 + p_rim * 0.45
+    a_bg = canvas[:, :, 3] / 255.0
+    a_out = pa + a_bg * (1.0 - pa)
+    safe_a = np.maximum(a_out, 1e-5)
+    for c in range(3):
+        canvas[:, :, c] = (255.0 * pa + canvas[:, :, c] * a_bg * (1.0 - pa)) / safe_a
+    canvas[:, :, 3] = a_out * 255.0
+
+    final = cv2.resize(np.clip(canvas, 0, 255).astype(np.uint8), (card_w, card_h), interpolation=cv2.INTER_AREA)
+    return imwrite_unicode(out_png, final)
+
+def _clip_title_card_chain(in_label, out_label, title_file, clip_num, title_len,
+                           W, H, fps, dur, title_y, font_file, anim_style,
+                           inputs, tmp_dir):
+    """Строит карточку названия клипа в стиле Apple Liquid Glass (без надписи TOP CLIPS):
+    скруглённое матовое стекло с бликом и кромкой, капсула «КЛИП #01» и крупный белый заголовок."""
+    show_dur = min(6.5, max(2.2, dur - 0.25))
+    fs = max(28, int(H * 0.038))
+    sub_fs = max(17, int(fs * 0.52))
+    badge_txt = f"КЛИП #{clip_num:02d}"
+
+    # Для Liquid Glass предпочитаем чистый Segoe UI Semibold/Bold (ближе всего к Apple SF Pro)
+    glass_font = font_file
+    for cand in ("C:/Windows/Fonts/seguisb.ttf", "C:/Windows/Fonts/segoeuib.ttf"):
+        if os.path.exists(cand):
+            glass_font = cand.replace(":", "\\:")
+            break
+
+    margin = 16  # запас под мягкую тень
+    pad_x = max(26, int(W * 0.016))
+    est_text_w = int(min(48, max(12, title_len)) * fs * 0.60)
+    inner_w = max(440, min(int(W * 0.62), pad_x * 2 + est_text_w + 18))
+    inner_h = max(112, int(fs * 2.95))
+    card_w = inner_w + margin * 2
+    card_h = inner_h + margin * 2
+
+    pill_w = max(128, int(sub_fs * 6.5))
+    pill_h = max(30, int(sub_fs * 1.60))
+    pill_x = margin + pad_x
+    pill_y = margin + max(14, int(inner_h * 0.14))
+    title_ty = pill_y + pill_h + max(10, int(inner_h * 0.10))
+
+    tx = max(12, W - card_w - 22)
+    ty = max(14, min(H - card_h - 16, int(title_y) - margin))
+    in_t = 0.55
+    out_t = 0.45
+    out_s = max(in_t + 0.4, show_dur - out_t)
+
+    card_png = os.path.join(tmp_dir, f"glass_card_{clip_num:03d}.png")
+    has_png = _make_liquid_glass_card_png(card_png, card_w, card_h, margin, pill_x, pill_y, pill_w, pill_h)
+
+    if has_png:
+        card_idx = inputs.count("-i")
+        inputs += ["-loop", "1", "-t", f"{show_dur:.3f}", "-i", card_png]
+        src_prefix = f"[{card_idx}:v]fps={fps:g},format=rgba,"
+    else:
+        src_prefix = f"color=c=0x141A24@0.78:s={card_w}x{card_h}:r={fps:g}:d={show_dur:.3f},format=rgba,"
+
+    card_chains = [
+        src_prefix +
+        f"drawtext=fontfile='{glass_font}':text='{badge_txt}':"
+        f"fontcolor=white@0.95:fontsize={sub_fs}:x={pill_x + 18}:y={pill_y + (pill_h - sub_fs) // 2}:"
+        f"shadowcolor=black@0.45:shadowx=0:shadowy=1,"
+        f"drawtext=fontfile='{glass_font}':textfile={_ff_path(title_file)}:"
+        f"fontcolor=white:fontsize={fs}:x={pill_x}:y={title_ty}:"
+        f"shadowcolor=black@0.65:shadowx=0:shadowy=2,"
+        f"fade=t=in:st=0:d=0.30:alpha=1,fade=t=out:st={out_s:.3f}:d={out_t:.3f}:alpha=1[tcard]"
+    ]
+
+    style = anim_style or CLIP_TITLE_ANIMS[0]
+    if "Bounce" in style or "Упругий" in style:
+        ox = (
+            f"if(lt(t\\,0.70)\\,{tx}+({W + 30 - tx})*exp(-6.5*t)*cos(11*t)\\,"
+            f"if(gt(t\\,{out_s:.3f})\\,{tx}+({W + 30 - tx})*pow((t-{out_s:.3f})/{out_t:.3f}\\,3)\\,{tx}))"
+        )
+        oy = str(ty)
+    elif "Drop" in style or "сверху" in style:
+        ox = str(tx)
+        oy = (
+            f"if(lt(t\\,{in_t:.3f})\\,{ty}-({ty + card_h + 20})*pow(1-t/{in_t:.3f}\\,3)\\,"
+            f"if(gt(t\\,{out_s:.3f})\\,{ty}-({ty + card_h + 20})*pow((t-{out_s:.3f})/{out_t:.3f}\\,3)\\,{ty}))"
+        )
+    else:
+        ox = (
+            f"if(lt(t\\,{in_t:.3f})\\,{tx}+({W + 30 - tx})*pow(1-t/{in_t:.3f}\\,3)\\,"
+            f"if(gt(t\\,{out_s:.3f})\\,{tx}+({W + 30 - tx})*pow((t-{out_s:.3f})/{out_t:.3f}\\,3)\\,{tx}))"
+        )
+        oy = str(ty)
+
+    card_chains.append(
+        f"[{in_label}][tcard]overlay=x='{ox}':y='{oy}':eof_action=pass:shortest=0:"
+        f"enable='between(t,0,{show_dur:.3f})'[{out_label}]"
+    )
+    return card_chains
+
+def _blur_box_chains(in_label, out_label, fx, fy, fw, fh, tag="b0", enable_expr=""):
+    """Размывает прямоугольную область кадра (3-проходный boxblur ≈ гауссово размытие).
+    Безопасно подбирает радиус под размеры области, чтобы FFmpeg не падал на узких плашках."""
+    fw = max(8, int(fw) & ~1)
+    fh = max(8, int(fh) & ~1)
+    min_dim = min(fw, fh)
+    lr = max(2, min(20, min_dim // 2 - 1))
+    cr = max(1, min(10, min_dim // 4 - 1))
+    return [
+        f"[{in_label}]split=2[{tag}_main][{tag}_src]",
+        f"[{tag}_src]crop={fw}:{fh}:{int(fx)}:{int(fy)},"
+        f"boxblur=luma_radius={lr}:luma_power=3:chroma_radius={cr}:chroma_power=2[{tag}_blur]",
+        f"[{tag}_main][{tag}_blur]overlay={int(fx)}:{int(fy)}{enable_expr}[{out_label}]",
+    ]
 
 def build_clips_compilation(clip_items, out_path, ffmpeg_bin, titles=True, fade=True,
-                            overlay_png=None, log=None):
-    """Нормализует клипы, накладывает титры и заглушку баннера, склеивает в один ролик."""
+                            blur_banner=True, overlay_png=None, log=None, title_anim=None,
+                            manual_box=None, manual_boxes=None, manual_ref=(1920, 1080),
+                            extra_boxes=None):
+    """Нормализует клипы, накладывает анимированные титры, размывает плашку баннера и склеивает в один ролик."""
     if not clip_items:
         raise RuntimeError("Клипы не скачались")
 
@@ -1332,9 +1730,7 @@ def build_clips_compilation(clip_items, out_path, ffmpeg_bin, titles=True, fade=
     shutil.rmtree(tmp_dir, ignore_errors=True)
     os.makedirs(tmp_dir, exist_ok=True)
 
-    logo = None
-    if overlay_png and os.path.exists(overlay_png):
-        logo = remove_fake_checkerboard_transparency(overlay_png, log)
+    hide_banner = bool(blur_banner or (overlay_png and os.path.exists(overlay_png)))
 
     font_file = "C\\:/Windows/Fonts/arialbd.ttf"
     if not os.path.exists("C:/Windows/Fonts/arialbd.ttf"):
@@ -1344,22 +1740,60 @@ def build_clips_compilation(clip_items, out_path, ffmpeg_bin, titles=True, fade=
     entries = []
     acc = 0.0
 
-    # один раз ищем плашку по всем клипам: раскладка у стрима одинаковая,
-    # поэтому надёжный бокс из любого клипа годится для остальных
+    def _scale_box(b_raw, ref_wh):
+        mx0, my0, mw0, mh0 = b_raw
+        rw, rh = ref_wh or (1920, 1080)
+        rw, rh = max(1, int(rw)), max(1, int(rh))
+        return (
+            max(0, int(mx0 * W / rw)),
+            max(0, int(my0 * H / rh)),
+            max(8, int(mw0 * W / rw)),
+            max(8, int(mh0 * H / rh)),
+        )
+
+    raw_manual = list(manual_boxes or [])
+    if manual_box and not raw_manual:
+        raw_manual = [manual_box]
+    scaled_manual_boxes = [_scale_box(b, manual_ref) for b in raw_manual]
+    scaled_extra_boxes = [_scale_box(b, manual_ref) for b in (extra_boxes or [])]
+
+    # Если задана ручная область — используем её напрямую (масштабируя под WxH);
+    # иначе ищем плашку автоматически по всем клипам (медианный кадр + консенсус)
     boxes = [(None, False)] * len(clip_items)
-    canonical = None
-    if logo:
+    norm_clean = []
+    canonical_norm = None
+    if hide_banner and scaled_manual_boxes:
+        if log:
+            desc = ", ".join(f"({b[0]},{b[1]} {b[2]}x{b[3]})" for b in scaled_manual_boxes)
+            log(f"[КЛИПЫ] Ручные зоны размытия: {desc}")
+    elif hide_banner:
         for j, item in enumerate(clip_items):
+            check_cancelled()
+            sw, sh, _, _, _ = probe_media(ffmpeg_bin, item["path"])
             b, clean = detect_banner_box(ffmpeg_bin, item["path"])
             boxes[j] = (b, clean)
-            if clean and canonical is None:
-                canonical = b
-        if canonical and log:
-            log(f"[КЛИПЫ] Плашка: x={canonical[0]}, y={canonical[1]}, {canonical[2]}x{canonical[3]}")
+            if clean and b and sw and sh:
+                norm_clean.append((b[0] / sw, b[1] / sh, b[2] / sw, b[3] / sh))
+        if norm_clean:
+            # Находим самый плотный кластер (основное положение плашки на стриме) и берём медиану
+            best_cluster = []
+            for nb in norm_clean:
+                cx0, cy0 = nb[0] + nb[2] * 0.5, nb[1] + nb[3] * 0.5
+                cl = [o for o in norm_clean
+                      if abs((o[0] + o[2] * 0.5) - cx0) < 0.06 and abs((o[1] + o[3] * 0.5) - cy0) < 0.06]
+                if len(cl) > len(best_cluster):
+                    best_cluster = cl
+            arr = np.array(best_cluster, dtype=np.float32)
+            canonical_norm = tuple(float(v) for v in np.median(arr, axis=0))
+            if log:
+                log(f"[КЛИПЫ] Плашка найдена в {len(norm_clean)}/{len(clip_items)} клипах "
+                    f"(размытие: x={int(canonical_norm[0]*W)}, y={int(canonical_norm[1]*H)}, "
+                    f"{int(canonical_norm[2]*W)}x{int(canonical_norm[3]*H)})")
         elif log:
-            log("[КЛИПЫ] Плашку не нашёл — баннер не закрываю")
+            log("[КЛИПЫ] Плашку не нашёл — размытие не требуется")
 
     for i, item in enumerate(clip_items):
+        check_cancelled()
         path = item["path"]
         title = " ".join((item.get("title") or "").split())
         src_w, src_h, _, has_audio, dur = probe_media(ffmpeg_bin, path)
@@ -1370,45 +1804,61 @@ def build_clips_compilation(clip_items, out_path, ffmpeg_bin, titles=True, fade=
         src_w, src_h = src_w or W, src_h or H
 
         inputs = ["-i", path]
-        chains = [f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps={fps:g}[base]"]
+        chains = [
+            f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
+            f"setsar=1,fps={fps:g},format=yuv420p,{_COLOR_VF}[base]"
+        ]
         cur = "base"
-        title_y = 40
+        title_y = 38
 
-        if logo:
-            b, clean = boxes[i]
-            box = b if clean else (canonical or b)
-            if box:
-                bx, by, bw, bh = box
-                bx, by = int(bx * W / src_w), int(by * H / src_h)
-                bw, bh = int(bw * W / src_w), int(bh * H / src_h)
-                tw, th = int(bw * 1.5), int(bh * 1.5)
-                px = max(0, min(W - tw, bx + bw // 2 - tw // 2))
-                py = max(0, min(H - th, by + bh // 2 - th // 2))
-                # картинка обычно вырезана с прозрачным фоном — под неё кладём плотную подложку,
-                # иначе плашка просвечивает по краям. Берём с запасом: контур может быть на пару пикселей уже
-                mx = max(4, int(bw * 0.04))
-                my = max(4, int(bh * 0.08))
-                fx = max(0, bx - mx)
-                fy = max(0, by - my)
-                fw2 = min(W - fx, bw + mx * 2)
-                fh2 = min(H - fy, bh + my * 2)
-                chains.append(f"[{cur}]drawbox=x={fx}:y={fy}:w={fw2}:h={fh2}:color=black:t=fill[bgb]")
-                inputs += ["-i", logo]
-                chains.append(f"[1:v]scale={tw}:{th}[logo]")
-                chains.append(f"[bgb][logo]overlay={px}:{py}[ov]")
-                cur = "ov"
-                title_y = min(H - 120, py + th + 24)
+        if hide_banner:
+            blur_rects = []
+            if scaled_manual_boxes:
+                for bx, by, bw, bh in scaled_manual_boxes:
+                    fx, fy = max(0, bx), max(0, by)
+                    blur_rects.append((fx, fy, min(W - fx, bw), min(H - fy, bh)))
+            else:
+                b, clean = boxes[i]
+                box = None
+                if clean and b:
+                    box = (int(b[0] * W / src_w), int(b[1] * H / src_h),
+                           int(b[2] * W / src_w), int(b[3] * H / src_h))
+                elif canonical_norm is not None:
+                    box = (int(canonical_norm[0] * W), int(canonical_norm[1] * H),
+                           int(canonical_norm[2] * W), int(canonical_norm[3] * H))
+                elif b:
+                    box = (int(b[0] * W / src_w), int(b[1] * H / src_h),
+                           int(b[2] * W / src_w), int(b[3] * H / src_h))
+                if box:
+                    bx, by, bw, bh = box
+                    mx = max(6, int(bw * 0.08))
+                    my = max(6, int(bh * 0.14))
+                    fx, fy = max(0, bx - mx), max(0, by - my)
+                    blur_rects.append((fx, fy, min(W - fx, bw + mx * 2), min(H - fy, bh + my * 2)))
+
+            for bx, by, bw, bh in scaled_extra_boxes:
+                fx, fy = max(0, bx), max(0, by)
+                blur_rects.append((fx, fy, min(W - fx, bw), min(H - fy, bh)))
+
+            for b_idx, (fx, fy, fw2, fh2) in enumerate(blur_rects):
+                if fw2 < 8 or fh2 < 8:
+                    continue
+                next_lbl = f"ov{b_idx}"
+                chains.extend(_blur_box_chains(cur, next_lbl, fx, fy, fw2, fh2, tag=f"b{b_idx}"))
+                cur = next_lbl
+                if fx > W * 0.45 and fy < H * 0.30:
+                    title_y = max(title_y, min(H - 140, fy + fh2 + 20))
 
         if titles and title:
+            short_title = (title[:47] + "…") if len(title) > 48 else title
             tf = os.path.join(tmp_dir, f"title_{i:03d}.txt")
             with open(tf, "w", encoding="utf-8") as f:
-                f.write(title[:80])
-            fs = max(26, int(H * 0.042))
-            chains.append(
-                f"[{cur}]drawtext=fontfile='{font_file}':textfile={_ff_path(tf)}:"
-                f"fontcolor=white:fontsize={fs}:x=w-tw-40:y={title_y}:"
-                f"box=1:boxcolor=black@0.6:boxborderw=14:fix_bounds=1[txt]"
-            )
+                f.write(short_title)
+            chains.extend(_clip_title_card_chain(
+                cur, "txt", tf, i + 1, len(short_title),
+                W, H, fps, dur, title_y, font_file, title_anim,
+                inputs, tmp_dir
+            ))
             cur = "txt"
 
         if fade and dur > 1.2:
@@ -1417,13 +1867,13 @@ def build_clips_compilation(clip_items, out_path, ffmpeg_bin, titles=True, fade=
 
         a_idx = "0:a"
         if not has_audio:
-            a_idx = str(len(inputs) // 2)
+            a_idx = str(inputs.count("-i"))
             inputs += ["-f", "lavfi", "-t", f"{max(1.0, dur):.3f}", "-i", "anullsrc=r=44100:cl=stereo"]
 
         name = f"norm_{i:03d}.mkv"
         out_i = os.path.join(tmp_dir, name)
         head = ["-filter_complex", ";".join(chains), "-map", f"[{cur}]"]
-        tail = video_enc_args(ffmpeg_bin, "ultrafast", 22, fps) + [
+        tail = video_enc_args(ffmpeg_bin, "ultrafast", 22, fps) + _COLOR_ARGS + [
             "-c:a", "aac", "-b:a", "192k", "-t", f"{dur:.3f}", out_i
         ]
 
@@ -1432,7 +1882,7 @@ def build_clips_compilation(clip_items, out_path, ffmpeg_bin, titles=True, fade=
             # частая причина нулевых кадров у клипов Twitch — битая аудиодорожка
             if log:
                 log(f"[КЛИПЫ] Клип {i + 1}: звук не читается, подставляю тишину")
-            s_idx = len(inputs) // 2
+            s_idx = inputs.count("-i")
             inputs2 = inputs + ["-f", "lavfi", "-t", f"{max(1.0, dur):.3f}", "-i", "anullsrc=r=44100:cl=stereo"]
             r = ffmpeg_run([ffmpeg_bin, "-y"] + inputs2 + head + ["-map", str(s_idx)] + tail, ffmpeg_bin, log)
 
@@ -2132,7 +2582,11 @@ class UnifiedDotaStudioApp:
             "chat_h": _get("cut_chat_h_entry", "550"),
             "use_overlay": _get("use_overlay_var", True),
             "overlay_file": _get("overlay_file_entry"),
+            "use_blur": _get("use_blur_var", False),
+            "cut_blur_zones": [list(z) for z in getattr(self, "cut_blur_zones", [])],
             "legacy_cutter_mode": _get("legacy_cutter_mode_var", True),
+            "tg_full_maps": _get("tg_full_maps_var", False),
+            "tg_full_limit": _get("tg_full_limit_var", "2 ГБ"),
             "cut_x": _get("cut_x_entry", "1580"),
             "cut_y": _get("cut_y_entry", "30"),
             "cut_w": _get("cut_w_entry", "290"),
@@ -2205,10 +2659,23 @@ class UnifiedDotaStudioApp:
             "clips_count": _get("clips_count_spin", "15"),
             "clips_out": _get("clips_out_entry"),
             "clips_titles": _get("clips_titles_var", True),
+            "clips_title_anim": _get("clips_title_anim_combo", CLIP_TITLE_ANIMS[0]),
             "clips_fade": _get("clips_fade_var", True),
             "clips_censor": _get("clips_censor_var", True),
             "clips_swears": _get("clips_swears_entry"),
             "clips_overlay": _get("clips_overlay_var", True),
+            "clips_blur_manual": _get("clips_blur_manual_var", False),
+            "clips_blur_x": _get("clips_blur_x_entry", "1520"),
+            "clips_blur_y": _get("clips_blur_y_entry", "25"),
+            "clips_blur_w": _get("clips_blur_w_entry", "360"),
+            "clips_blur_h": _get("clips_blur_h_entry", "95"),
+            "clips_blur2_on": _get("clips_blur2_var", False),
+            "clips_blur2_x": _get("clips_blur2_x_entry", "40"),
+            "clips_blur2_y": _get("clips_blur2_y_entry", "940"),
+            "clips_blur2_w": _get("clips_blur2_w_entry", "320"),
+            "clips_blur2_h": _get("clips_blur2_h_entry", "90"),
+            "clips_blur_ref_w": getattr(self, "clips_blur_ref_w", 1920),
+            "clips_blur_ref_h": getattr(self, "clips_blur_ref_h", 1080),
             "clips_png": _get("clips_png_entry"),
 
             # Shorts
@@ -2218,6 +2685,11 @@ class UnifiedDotaStudioApp:
             "shorts_cam_y": _get("shorts_cam_y", "720"),
             "shorts_cam_w": _get("shorts_cam_w", "400"),
             "shorts_cam_h": _get("shorts_cam_h", "300"),
+            "shorts_cam2_on": _get("shorts_cam2_var", False),
+            "shorts_cam2_x": _get("shorts_cam2_x", "0"),
+            "shorts_cam2_y": _get("shorts_cam2_y", "720"),
+            "shorts_cam2_w": _get("shorts_cam2_w", "400"),
+            "shorts_cam2_h": _get("shorts_cam2_h", "300"),
             "shorts_count": _get("shorts_count_spin", "5"),
             "shorts_duration": _get("shorts_dur_slider", 30),
             "shorts_censor": _get("shorts_censor_var", True),
@@ -2277,6 +2749,14 @@ class UnifiedDotaStudioApp:
             _set_entry("cut_chat_w_entry", c.get("chat_w", "340"))
             _set_entry("cut_chat_h_entry", c.get("chat_h", "550"))
             if hasattr(self, 'use_overlay_var'): self.use_overlay_var.set(c.get("use_overlay", True))
+            if hasattr(self, 'use_blur_var'): self.use_blur_var.set(c.get("use_blur", False))
+            if hasattr(self, 'cut_blur_zones'):
+                raw_zones = c.get("cut_blur_zones", [])
+                self.cut_blur_zones = [
+                    [int(z[0]), int(z[1]), int(z[2]), int(z[3])]
+                    for z in raw_zones if isinstance(z, (list, tuple)) and len(z) == 4
+                ]
+                self._refresh_cut_blur_listbox()
             _set_entry("overlay_file_entry", c.get("overlay_file", find_default_overlay_image()))
             _set_entry("cut_x_entry", c.get("cut_x", "1580"))
             _set_entry("cut_y_entry", c.get("cut_y", "30"))
@@ -2315,6 +2795,8 @@ class UnifiedDotaStudioApp:
             _set_entry("teaser_cam_w", c.get("teaser_cam_w", "400"))
             _set_entry("teaser_cam_h", c.get("teaser_cam_h", "300"))
             if hasattr(self, 'legacy_cutter_mode_var'): self.legacy_cutter_mode_var.set(c.get("legacy_cutter_mode", True))
+            if hasattr(self, 'tg_full_maps_var'): self.tg_full_maps_var.set(c.get("tg_full_maps", False))
+            if hasattr(self, 'tg_full_limit_var'): self.tg_full_limit_var.set(c.get("tg_full_limit", "2 ГБ"))
             if hasattr(self, 'smooth_cuts_var'): self.smooth_cuts_var.set(c.get("smooth_cuts", True))
             if hasattr(self, 'censor_after_cut_var'): self.censor_after_cut_var.set(c.get("censor_after_cut", True))
             _set_entry("audio_delay_spin", c.get("audio_delay", "0"))
@@ -2382,10 +2864,24 @@ class UnifiedDotaStudioApp:
             _set_entry("clips_count_spin", c.get("clips_count", "15"))
             _set_entry("clips_out_entry", c.get("clips_out", os.path.abspath("DAXAK_TOP_CLIPS_MONTH.mp4")))
             if hasattr(self, 'clips_titles_var'): self.clips_titles_var.set(c.get("clips_titles", True))
+            if hasattr(self, 'clips_title_anim_combo') and c.get("clips_title_anim") in CLIP_TITLE_ANIMS:
+                self.clips_title_anim_combo.set(c["clips_title_anim"])
             if hasattr(self, 'clips_fade_var'): self.clips_fade_var.set(c.get("clips_fade", True))
             if hasattr(self, 'clips_censor_var'): self.clips_censor_var.set(c.get("clips_censor", True))
             _set_entry("clips_swears_entry", c.get("clips_swears", find_default_swears_file()))
             if hasattr(self, 'clips_overlay_var'): self.clips_overlay_var.set(c.get("clips_overlay", True))
+            if hasattr(self, 'clips_blur_manual_var'): self.clips_blur_manual_var.set(c.get("clips_blur_manual", False))
+            _set_entry("clips_blur_x_entry", c.get("clips_blur_x", "1520"))
+            _set_entry("clips_blur_y_entry", c.get("clips_blur_y", "25"))
+            _set_entry("clips_blur_w_entry", c.get("clips_blur_w", "360"))
+            _set_entry("clips_blur_h_entry", c.get("clips_blur_h", "95"))
+            if hasattr(self, 'clips_blur2_var'): self.clips_blur2_var.set(c.get("clips_blur2_on", False))
+            _set_entry("clips_blur2_x_entry", c.get("clips_blur2_x", "40"))
+            _set_entry("clips_blur2_y_entry", c.get("clips_blur2_y", "940"))
+            _set_entry("clips_blur2_w_entry", c.get("clips_blur2_w", "320"))
+            _set_entry("clips_blur2_h_entry", c.get("clips_blur2_h", "90"))
+            self.clips_blur_ref_w = int(c.get("clips_blur_ref_w", 1920) or 1920)
+            self.clips_blur_ref_h = int(c.get("clips_blur_ref_h", 1080) or 1080)
             _set_entry("clips_png_entry", c.get("clips_png", find_default_overlay_image()))
 
             # Shorts
@@ -2395,6 +2891,11 @@ class UnifiedDotaStudioApp:
             _set_entry("shorts_cam_y", c.get("shorts_cam_y", "720"))
             _set_entry("shorts_cam_w", c.get("shorts_cam_w", "400"))
             _set_entry("shorts_cam_h", c.get("shorts_cam_h", "300"))
+            if hasattr(self, 'shorts_cam2_var'): self.shorts_cam2_var.set(c.get("shorts_cam2_on", False))
+            _set_entry("shorts_cam2_x", c.get("shorts_cam2_x", "0"))
+            _set_entry("shorts_cam2_y", c.get("shorts_cam2_y", "720"))
+            _set_entry("shorts_cam2_w", c.get("shorts_cam2_w", "400"))
+            _set_entry("shorts_cam2_h", c.get("shorts_cam2_h", "300"))
             _set_entry("shorts_count_spin", c.get("shorts_count", "5"))
             s_dur = c.get("shorts_duration", 30)
             if hasattr(self, 'shorts_dur_slider'):
@@ -2499,6 +3000,23 @@ class UnifiedDotaStudioApp:
         self.cut_w_entry = ttk.Entry(b_detect_row, width=5); self.cut_w_entry.insert(0, "290"); self.cut_w_entry.pack(side=tk.LEFT, padx=(2, 6))
         ttk.Label(b_detect_row, text="H:").pack(side=tk.LEFT)
         self.cut_h_entry = ttk.Entry(b_detect_row, width=5); self.cut_h_entry.insert(0, "70"); self.cut_h_entry.pack(side=tk.LEFT, padx=(2, 10))
+
+        blur_box = ttk.LabelFrame(self.tab_cutter, text=" 3б. Размытие областей (сколько угодно, можно без него) ", padding="6")
+        blur_box.pack(fill=tk.X, pady=3)
+        bl_top = ttk.Frame(blur_box); bl_top.pack(fill=tk.X, pady=2)
+        self.use_blur_var = tk.BooleanVar(value=False)
+        self.cut_blur_zones = []
+        ttk.Checkbutton(bl_top, text="💧 Размывать области", variable=self.use_blur_var).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Button(bl_top, text="➕ Добавить область (мышкой)", command=self.add_cut_blur_zone).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(bl_top, text="🗑 Удалить", command=self.remove_cut_blur_zone).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(bl_top, text="🧹 Очистить все", command=self.clear_cut_blur_zones).pack(side=tk.LEFT)
+
+        bl_list_row = ttk.Frame(blur_box); bl_list_row.pack(fill=tk.X, pady=(3, 0))
+        self.cut_blur_listbox = tk.Listbox(bl_list_row, height=3, selectmode=tk.EXTENDED, font=("Consolas", 9))
+        self.cut_blur_listbox.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        bl_scroll = ttk.Scrollbar(bl_list_row, orient=tk.VERTICAL, command=self.cut_blur_listbox.yview)
+        bl_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.cut_blur_listbox.config(yscrollcommand=bl_scroll.set)
 
         dict_box = ttk.LabelFrame(self.tab_cutter, text=" 4. Словарь матов ru_curse_words.txt ", padding="6")
         dict_box.pack(fill=tk.X, pady=3)
@@ -2636,6 +3154,20 @@ class UnifiedDotaStudioApp:
         self.ad_cut_entry = ttk.Entry(adv_row, width=48); self.ad_cut_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
         ttk.Button(adv_row, text="Обзор...", command=self.browse_ad_cut_file).pack(side=tk.LEFT)
 
+        tg_full_box = ttk.LabelFrame(self.tab_cutter, text=" 9. Полные катки для Telegram (без цензуры) ", padding="6")
+        tg_full_box.pack(fill=tk.X, pady=3)
+        tg_full_row = ttk.Frame(tg_full_box); tg_full_row.pack(fill=tk.X, pady=2)
+        self.tg_full_maps_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(tg_full_row, text="📲 Сохранять полные катки для ТГ (без цензуры)",
+                        variable=self.tg_full_maps_var).pack(side=tk.LEFT, padx=(0, 15))
+        ttk.Label(tg_full_row, text="Лимит части:").pack(side=tk.LEFT)
+        self.tg_full_limit_var = tk.StringVar(value="2 ГБ")
+        ttk.Combobox(tg_full_row, textvariable=self.tg_full_limit_var, state="readonly", width=16,
+                     values=["2 ГБ", "4 ГБ (Premium)", "Не резать"]).pack(side=tk.LEFT, padx=5)
+        ttk.Label(tg_full_box,
+                  text="Вырезает карты целиком без потери качества (-c copy за ~10с). Если тяжелее лимита — режет на части.",
+                  font=("Arial", 8, "italic"), foreground="#00aa00").pack(anchor=tk.W, pady=(2, 0))
+
         run_row = ttk.Frame(self.tab_cutter)
         run_row.pack(fill=tk.X, pady=6)
         self.btn_run_cutter = ttk.Button(run_row, text="▶ СОБРАТЬ ФИНАЛ (БЕЗ РАССИНХРОНА)", command=self.start_cutter)
@@ -2650,6 +3182,66 @@ class UnifiedDotaStudioApp:
             d, b = os.path.split(fn); name, _ = os.path.splitext(b)
             self.cut_output_entry.delete(0, tk.END); self.cut_output_entry.insert(0, os.path.normpath(os.path.join(d, f"{name}_FINAL_SERIES.mp4")))
             self.save_settings()
+
+    def _refresh_cut_blur_listbox(self):
+        if not hasattr(self, "cut_blur_listbox"):
+            return
+        self.cut_blur_listbox.delete(0, tk.END)
+        for idx, (bx, by, bw, bh) in enumerate(self.cut_blur_zones, 1):
+            self.cut_blur_listbox.insert(tk.END, f"#{idx}  X={bx}, Y={by}, W={bw}, H={bh}")
+
+    def add_cut_blur_zone(self):
+        video_p = self.cut_input_entry.get().strip()
+        if not video_p or not os.path.exists(video_p):
+            messagebox.showerror("Ошибка", "Сначала выберите исходный VOD!")
+            return
+        if not CV2_AVAILABLE:
+            messagebox.showerror("Ошибка", "cv2 не установлен!")
+            return
+        cap = cv2.VideoCapture(video_p)
+        total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(total_f * 0.35))
+        ret, frame = cap.read()
+        cap.release()
+        if not ret or frame is None:
+            messagebox.showerror("Ошибка", "Не удалось прочитать кадр!")
+            return
+
+        preview = frame.copy()
+        for idx, (bx, by, bw, bh) in enumerate(self.cut_blur_zones, 1):
+            cv2.rectangle(preview, (bx, by), (bx + bw, by + bh), (0, 80, 255), 2)
+            cv2.putText(preview, f"BLUR #{idx}", (max(10, bx), max(24, by - 6)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 80, 255), 2)
+
+        win = f"Выделите область размытия #{len(self.cut_blur_zones) + 1} (ENTER — добавить, ESC — отмена)"
+        cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(win, 1280, 720)
+        ux, uy, uw, uh = cv2.selectROI(win, preview, fromCenter=False, showCrosshair=True)
+        cv2.destroyAllWindows()
+
+        if uw > 10 and uh > 10:
+            self.cut_blur_zones.append([int(ux), int(uy), int(uw), int(uh)])
+            self.use_blur_var.set(True)
+            self._refresh_cut_blur_listbox()
+            self.save_settings()
+
+    def remove_cut_blur_zone(self):
+        sel = list(self.cut_blur_listbox.curselection())
+        if not sel:
+            return
+        for idx in reversed(sel):
+            if 0 <= idx < len(self.cut_blur_zones):
+                self.cut_blur_zones.pop(idx)
+        if not self.cut_blur_zones:
+            self.use_blur_var.set(False)
+        self._refresh_cut_blur_listbox()
+        self.save_settings()
+
+    def clear_cut_blur_zones(self):
+        self.cut_blur_zones.clear()
+        self.use_blur_var.set(False)
+        self._refresh_cut_blur_listbox()
+        self.save_settings()
 
     def open_teaser_cam_selector(self):
         video_p = self.cut_input_entry.get().strip()
@@ -2864,6 +3456,10 @@ class UnifiedDotaStudioApp:
         do_overlay = self.use_overlay_var.get() and os.path.exists(png_overlay)
         do_keep_kills = self.keep_kills_var.get()
         do_smooth = self.smooth_cuts_var.get()
+        blur_zones = ([tuple(z) for z in getattr(self, "cut_blur_zones", [])]
+                      if (getattr(self, "use_blur_var", None) is not None and self.use_blur_var.get()) else [])
+        do_tg_full = getattr(self, "tg_full_maps_var", None) is not None and self.tg_full_maps_var.get()
+        tg_full_limit = self.tg_full_limit_var.get() if hasattr(self, "tg_full_limit_var") else "2 ГБ"
 
         clean_audio_wav = None
 
@@ -2948,6 +3544,10 @@ class UnifiedDotaStudioApp:
                 self.log("[РЕЖИМ] Включен НОВЫЙ РЕЖИМ: строгий отбор под хронометраж.")
 
             all_story_segments = []
+            story_priorities = []
+            rms_norm_ref = float(np.percentile(rms_values, 99)) if len(rms_values) else 1.0
+            rms_norm_ref = max(rms_norm_ref, 1.0)
+
             for map_num, m_start, m_end_c, m_dur in parsed_maps_info:
                 this_map_budget = m_dur * compression_ratio
                 self.log(f"--- ОБРАБОТКА КАРТЫ {map_num} (длина {int(m_dur//60)} мин) ---")
@@ -2955,7 +3555,7 @@ class UnifiedDotaStudioApp:
                 map_segs = []
                 used_map_budget = 0.0
 
-                # 1. Драфт (пики) и Трон
+                # 1. Драфт (пики) и Трон — высший приоритет (10000), никогда не выкидываются
                 draft_min = 1.5
                 try:
                     if getattr(self, "draft_min_spins", None):
@@ -2965,28 +3565,32 @@ class UnifiedDotaStudioApp:
                 intro_len = max(0.0, draft_min * 60.0) if self.keep_intro_var.get() else 0.0
                 intro_len = min(intro_len, max(0.0, m_dur - 60.0))
                 if intro_len > 0 and m_dur > 180:
-                    map_segs.append({'range': [m_start, m_start + intro_len], 'priority': 9999})
+                    map_segs.append({'range': [m_start, m_start + intro_len], 'priority': 10000.0})
                     used_map_budget += intro_len
                     self.log(f"[ДРАФТ] Карта {map_num}: сохранено {intro_len / 60.0:.1f} мин с начала карты.")
 
                 outro_len = 120.0 if self.keep_outro_var.get() else 0.0
                 if outro_len > 0 and m_dur > (intro_len + outro_len + 60):
-                    map_segs.append({'range': [m_end_c - outro_len, m_end_c], 'priority': 9999})
+                    map_segs.append({'range': [m_end_c - outro_len, m_end_c], 'priority': 10000.0})
                     used_map_budget += outro_len
 
-                # 2. Детектор килов (в старом режиме порог мягче, чтобы ничего не пропустить)
+                # 2. Детектор килов — приоритет 5000..7000 (ВСЕГДА выше аудио-пиков 0..500 и добора 2000)
                 cv_kill_segments = []
                 if do_keep_kills:
                     cv_kill_segments = detect_dota_kills(video_path, m_start + intro_len, m_end_c - outro_len, self.log)
                     for k_seg in cv_kill_segments:
                         k_s = k_seg[0]
-                        k_e = k_seg[1] if is_legacy_mode else min(k_seg[1], k_s + 90.0)
+                        # В новом режиме не режем затяжные тимфайты на 90с — даём до 180с (байбеки/Рошан)
+                        k_e = k_seg[1] if is_legacy_mode else min(k_seg[1], k_s + 180.0)
                         sub_k = rms_values[int(k_s):int(k_e)]
-                        prio = 500 + (np.max(sub_k) if len(sub_k) > 0 else 0)
+                        loud_bonus = 500.0 * min(1.0, (float(np.max(sub_k)) / rms_norm_ref) if len(sub_k) > 0 else 0.0)
+                        dur_bonus = min(1500.0, (k_e - k_s) * 10.0)
+                        prio = 5000.0 + dur_bonus + loud_bonus
                         map_segs.append({'range': [k_s, k_e], 'priority': prio})
                         used_map_budget += (k_e - k_s)
 
-                # 3. Аудио-пики — в старом режиме только если килы не найдены (иначе карта раздувается вдвое)
+                # 3. Аудио-пики (филлер, приоритет 0..500) — только добирают свободный бюджет,
+                # но никогда не вытесняют реальные тимфайты
                 rem_map_budget = this_map_budget - used_map_budget
                 need_filler = (not is_legacy_mode and rem_map_budget > 30.0) or (is_legacy_mode and not cv_kill_segments)
                 if need_filler:
@@ -3009,7 +3613,8 @@ class UnifiedDotaStudioApp:
                             post_roll = 15.0
                             act_start = max(s_sec, peak_abs - pre_roll)
                             act_end = min(e_sec, peak_abs + post_roll)
-                            cands.append({'range': [act_start, act_end], 'priority': float(sub[p])})
+                            norm_prio = 500.0 * min(1.0, float(sub[p]) / rms_norm_ref)
+                            cands.append({'range': [act_start, act_end], 'priority': norm_prio})
                         cands.sort(key=lambda x: x['priority'], reverse=True)
                         sel = []
                         acc_dur = 0.0
@@ -3023,7 +3628,7 @@ class UnifiedDotaStudioApp:
                     map_segs.extend(get_peaks(e_end, mf_end, tgt_calc * 0.45, min_dist=25))
                     map_segs.extend(get_peaks(mf_end, mid_end, tgt_calc * 0.20, min_dist=25))
 
-                # 4. Умный добор: яркие моменты из расшифровки, которых нет в монтаже
+                # 4. Умный добор: яркие моменты из расшифровки (приоритет 2000 — выше филлера, ниже тимфайтов)
                 if smart_rows:
                     lo = m_start + intro_len
                     hi = m_end_c - outro_len
@@ -3037,14 +3642,14 @@ class UnifiedDotaStudioApp:
                             seg = [max(m_start, pt - 8.0), min(m_end_c, pt + 12.0)]
                             if any(seg[0] < b and a < seg[1] for a, b in covered):
                                 continue
-                            map_segs.append({'range': seg, 'priority': 400})
+                            map_segs.append({'range': seg, 'priority': 2000.0})
                             covered.append(seg)
                             added += 1
                             self.log(f"[ДОБОР] +{format_time_hms(seg[0])} — {why}")
                         if added:
                             self.log(f"[ДОБОР] Карта {map_num}: добавлено моментов {added}.")
 
-                # Склейка перекрывающихся сцен
+                # Склейка перекрывающихся и близких сцен (промежуток < 7 с не вырезаем — иначе рваная речь)
                 raw_intervals = sorted(map_segs, key=lambda x: x['range'][0])
                 merged_intervals = []
                 for item in raw_intervals:
@@ -3052,7 +3657,7 @@ class UnifiedDotaStudioApp:
                     p = item['priority']
                     if not merged_intervals:
                         merged_intervals.append({'range': r[:], 'priority': p})
-                    elif r[0] <= merged_intervals[-1]['range'][1] + (6.0 if is_legacy_mode else 3.0):
+                    elif r[0] <= merged_intervals[-1]['range'][1] + 7.0:
                         merged_intervals[-1]['range'][1] = max(merged_intervals[-1]['range'][1], r[1])
                         merged_intervals[-1]['priority'] = max(merged_intervals[-1]['priority'], p)
                     else:
@@ -3060,20 +3665,27 @@ class UnifiedDotaStudioApp:
 
                 # В СТАРОМ РЕЖИМЕ берем все килы и сцены карты без вырезания
                 if is_legacy_mode:
-                    selected_for_map = [item['range'] for item in merged_intervals]
+                    selected_items = merged_intervals
                 else:
-                    # В НОВОМ РЕЖИМЕ укладываемся в бюджет карты
+                    # В НОВОМ РЕЖИМЕ укладываемся в бюджет карты:
+                    # сначала гарантированно берём драфт/трон (10000) и тимфайты (5000+), затем добор и филлер
                     merged_intervals.sort(key=lambda x: x['priority'], reverse=True)
-                    selected_for_map = []
+                    selected_items = []
                     cur_map_total = 0.0
                     for item in merged_intervals:
                         dur = item['range'][1] - item['range'][0]
                         if item['priority'] >= 9000 or (cur_map_total + dur) <= this_map_budget:
-                            selected_for_map.append(item['range'])
+                            selected_items.append(item)
+                            cur_map_total += dur
+                        elif item['priority'] >= 5000 and (cur_map_total + dur) <= this_map_budget * 1.12:
+                            # крупный тимфайт чуть вылез за бюджет — лучше +12% хронометража, чем пропустить драку
+                            selected_items.append(item)
                             cur_map_total += dur
 
-                selected_for_map.sort(key=lambda x: x[0])
-                all_story_segments.extend(selected_for_map)
+                selected_items.sort(key=lambda x: x['range'][0])
+                for it in selected_items:
+                    all_story_segments.append(it['range'])
+                    story_priorities.append(it['priority'])
 
             # Границы по речи: не начинать и не обрывать фразу на середине.
             # Берём короткие окна вокруг точек реза — быстрее в 2-4 раза на длинных драках.
@@ -3096,38 +3708,40 @@ class UnifiedDotaStudioApp:
                     for (os_, oe), (ns, ne) in zip(all_story_segments, fixed):
                         if abs(ns - os_) > 0.05 or abs(ne - oe) > 0.05:
                             moved += 1
-                    all_story_segments = []
-                    for s, e in fixed:
-                        if all_story_segments and s <= all_story_segments[-1][1] + 1.0:
-                            all_story_segments[-1][1] = max(all_story_segments[-1][1], e)
+                    merged_story = []
+                    merged_prio = []
+                    for (s, e), pr in zip(fixed, story_priorities):
+                        # Если между сценами после подтяжки речи осталось <= 6 с — не делаем рваную склейку
+                        if merged_story and s <= merged_story[-1][1] + 6.0:
+                            merged_story[-1][1] = max(merged_story[-1][1], e)
+                            merged_prio[-1] = max(merged_prio[-1], pr)
                         else:
-                            all_story_segments.append([s, e])
+                            merged_story.append([s, e])
+                            merged_prio.append(pr)
+                    all_story_segments = merged_story
+                    story_priorities = merged_prio
                     self.log(f"[РЕЧЬ] Поправлено кусков: {moved}, после склейки: {len(all_story_segments)}.")
 
-            # Финальная проверка
+            # Финальная проверка хронометража: мягкий запас +10%, и при переборе выкидываем
+            # только самые низкоприоритетные филлер-сцены (никогда не отрубаем трон и ключевые файты!)
             teaser_total_s = sum(e - s for s, e in teaser_segments)
-            if not is_legacy_mode:
-                allowed_story_s = max(60.0, total_target_sec - teaser_total_s)
-                final_story_capped = []
-                acc_sec = 0.0
-                for seg in all_story_segments:
-                    dur = seg[1] - seg[0]
-                    if acc_sec + dur <= allowed_story_s:
-                        final_story_capped.append(seg)
-                        acc_sec += dur
-                    else:
-                        rem = allowed_story_s - acc_sec
-                        if rem > 12.0:
-                            end = seg[0] + rem
-                            # не рвать фразу на полуслове: отступаем к её началу
-                            for a_fr, b_fr in phrases:
-                                if a_fr < end < b_fr:
-                                    end = max(seg[0] + 5.0, a_fr - 0.4)
-                                    break
-                            if end - seg[0] > 5.0:
-                                final_story_capped.append([seg[0], end])
-                        break
-                all_story_segments = final_story_capped
+            if not is_legacy_mode and all_story_segments:
+                allowed_story_s = max(60.0, total_target_sec * 1.10 - teaser_total_s)
+                cur_story_s = sum(e - s for s, e in all_story_segments)
+                if cur_story_s > allowed_story_s:
+                    # Удаляем сцены с минимальным приоритетом (< 5000), пока не влезем в лимит
+                    order = sorted(range(len(all_story_segments)), key=lambda idx: story_priorities[idx])
+                    dropped = set()
+                    for idx in order:
+                        if cur_story_s <= allowed_story_s:
+                            break
+                        if story_priorities[idx] >= 5000:
+                            break
+                        cur_story_s -= (all_story_segments[idx][1] - all_story_segments[idx][0])
+                        dropped.add(idx)
+                    if dropped:
+                        all_story_segments = [seg for idx, seg in enumerate(all_story_segments) if idx not in dropped]
+                        self.log(f"[БАЛАНС] Убрано {len(dropped)} второстепенных сцен для удержания хронометража (файты и трон сохранены).")
 
             total_s = teaser_total_s + sum(e - s for s, e in all_story_segments)
             self.log("=" * 60)
@@ -3433,6 +4047,19 @@ class UnifiedDotaStudioApp:
                 filter_chains.append(f"[{cur_v}][logo]overlay={pos_x}:{pos_y}{intro_enable}[v_out]")
                 cur_v = "v_out"
 
+            if blur_zones:
+                for bi, (bx, by, bw, bh) in enumerate(blur_zones):
+                    bx_c = max(0, min(vid_w - 8, int(bx)))
+                    by_c = max(0, min(vid_h - 8, int(by)))
+                    bw_c = max(8, min(vid_w - bx_c, int(bw)))
+                    bh_c = max(8, min(vid_h - by_c, int(bh)))
+                    next_v = f"v_blur_{bi}"
+                    filter_chains.extend(_blur_box_chains(
+                        cur_v, next_v, bx_c, by_c, bw_c, bh_c, tag=f"mb{bi}", enable_expr=intro_enable
+                    ))
+                    cur_v = next_v
+                self.log(f"[РАЗМЫТИЕ] Применено областей размытия: {len(blur_zones)} шт.")
+
             if clean_audio_wav and os.path.exists(clean_audio_wav):
                 aud_idx = inputs.count("-i")
                 inputs.extend(["-i", clean_audio_wav])
@@ -3582,11 +4209,19 @@ class UnifiedDotaStudioApp:
             if saved_report:
                 self.log(f"[ОТЧЕТ] Текстовый файл со склейками сохранен: {os.path.basename(saved_report)}")
 
+            tg_saved_files = []
+            if do_tg_full and parsed_maps_info:
+                tg_saved_files = export_full_maps_for_telegram(
+                    self.ffmpeg_bin, video_path, output_path, parsed_maps_info,
+                    limit_label=tg_full_limit, log=self.log,
+                )
+
             self.log("=" * 60)
             self.log(f"[УСПЕХ] Ролик успешно смонтирован: {output_path}")
-            self.root.after(0, lambda: messagebox.showinfo(
+            tg_note = f"\nПолных каток для ТГ (без цензуры): {len(tg_saved_files)} шт." if tg_saved_files else ""
+            self.root.after(0, lambda note=tg_note: messagebox.showinfo(
                 "Успех!", 
-                f"Ролик готов!\nХронометраж: {int(total_s//60)} мин ({int(total_s//3600)}ч {int((total_s%3600)//60)}м)\nФайл с таймкодами и склейками сохранен рядом с видео!"
+                f"Ролик готов!\nХронометраж: {int(total_s//60)} мин ({int(total_s//3600)}ч {int((total_s%3600)//60)}м)\nФайл с таймкодами и склейками сохранен рядом с видео!{note}"
             ))
 
         except CancelledError:
@@ -4137,7 +4772,13 @@ class UnifiedDotaStudioApp:
         ttk.Button(row2, text="Обзор...", command=self.browse_clips_out).pack(side=tk.LEFT)
 
         c_opt_box = ttk.LabelFrame(self.tab_clips, text=" 2. Стиль, плашки и оформление клипов ", padding="8"); c_opt_box.pack(fill=tk.X, pady=4)
-        self.clips_titles_var = tk.BooleanVar(value=True); ttk.Checkbutton(c_opt_box, text="🏷 Название клипа в ПРАВОМ ВЕРХНЕМ углу", variable=self.clips_titles_var).pack(anchor=tk.W)
+        opt_t = ttk.Frame(c_opt_box); opt_t.pack(fill=tk.X, pady=2)
+        self.clips_titles_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt_t, text="🏷 Анимированное название клипа", variable=self.clips_titles_var).pack(side=tk.LEFT)
+        ttk.Label(opt_t, text="Анимация:").pack(side=tk.LEFT, padx=(16, 4))
+        self.clips_title_anim_combo = ttk.Combobox(opt_t, values=CLIP_TITLE_ANIMS, state="readonly", width=26)
+        self.clips_title_anim_combo.set(CLIP_TITLE_ANIMS[0])
+        self.clips_title_anim_combo.pack(side=tk.LEFT)
         self.clips_fade_var = tk.BooleanVar(value=True); ttk.Checkbutton(c_opt_box, text="✨ Плавный переход между клипами (Smooth Fade)", variable=self.clips_fade_var).pack(anchor=tk.W)
 
         opt_r1 = ttk.Frame(c_opt_box); opt_r1.pack(fill=tk.X, pady=4)
@@ -4146,9 +4787,28 @@ class UnifiedDotaStudioApp:
         ttk.Button(opt_r1, text="Обзор словаря...", command=self.browse_swears_file).pack(side=tk.LEFT)
 
         opt_r2 = ttk.Frame(c_opt_box); opt_r2.pack(fill=tk.X, pady=2)
-        self.clips_overlay_var = tk.BooleanVar(value=True); ttk.Checkbutton(opt_r2, text="🖼 Закрыть FONBET (1.5x)", variable=self.clips_overlay_var).pack(side=tk.LEFT)
-        self.clips_png_entry = ttk.Entry(opt_r2, width=38); self.clips_png_entry.pack(side=tk.LEFT, padx=8)
-        ttk.Button(opt_r2, text="Обзор PNG...", command=self.browse_overlay_file).pack(side=tk.LEFT)
+        self.clips_overlay_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt_r2, text="💧 Размывать логотип FONBET", variable=self.clips_overlay_var).pack(side=tk.LEFT, padx=(0, 12))
+        self.clips_blur_manual_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(opt_r2, text="Вручную (выделенная область)", variable=self.clips_blur_manual_var).pack(side=tk.LEFT)
+
+        opt_r3 = ttk.Frame(c_opt_box); opt_r3.pack(fill=tk.X, pady=2)
+        ttk.Button(opt_r3, text="🔍 Выделить 1-ю...", command=lambda: self.open_clips_blur_selector(1)).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Label(opt_r3, text="X:").pack(side=tk.LEFT); self.clips_blur_x_entry = ttk.Entry(opt_r3, width=5); self.clips_blur_x_entry.insert(0, "1520"); self.clips_blur_x_entry.pack(side=tk.LEFT, padx=(2, 6))
+        ttk.Label(opt_r3, text="Y:").pack(side=tk.LEFT); self.clips_blur_y_entry = ttk.Entry(opt_r3, width=5); self.clips_blur_y_entry.insert(0, "25"); self.clips_blur_y_entry.pack(side=tk.LEFT, padx=(2, 6))
+        ttk.Label(opt_r3, text="W:").pack(side=tk.LEFT); self.clips_blur_w_entry = ttk.Entry(opt_r3, width=5); self.clips_blur_w_entry.insert(0, "360"); self.clips_blur_w_entry.pack(side=tk.LEFT, padx=(2, 6))
+        ttk.Label(opt_r3, text="H:").pack(side=tk.LEFT); self.clips_blur_h_entry = ttk.Entry(opt_r3, width=5); self.clips_blur_h_entry.insert(0, "95"); self.clips_blur_h_entry.pack(side=tk.LEFT, padx=(2, 8))
+        self.clips_blur_ref_w, self.clips_blur_ref_h = 1920, 1080
+        ttk.Label(opt_r3, text="(если выкл. «Вручную» — автопоиск)", font=("Arial", 8, "italic"), foreground="#00aa00").pack(side=tk.LEFT)
+
+        opt_r4 = ttk.Frame(c_opt_box); opt_r4.pack(fill=tk.X, pady=2)
+        self.clips_blur2_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(opt_r4, text="2-я зона:", variable=self.clips_blur2_var).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(opt_r4, text="🔍 Выделить 2-ю...", command=lambda: self.open_clips_blur_selector(2)).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Label(opt_r4, text="X:").pack(side=tk.LEFT); self.clips_blur2_x_entry = ttk.Entry(opt_r4, width=5); self.clips_blur2_x_entry.insert(0, "40"); self.clips_blur2_x_entry.pack(side=tk.LEFT, padx=(2, 6))
+        ttk.Label(opt_r4, text="Y:").pack(side=tk.LEFT); self.clips_blur2_y_entry = ttk.Entry(opt_r4, width=5); self.clips_blur2_y_entry.insert(0, "940"); self.clips_blur2_y_entry.pack(side=tk.LEFT, padx=(2, 6))
+        ttk.Label(opt_r4, text="W:").pack(side=tk.LEFT); self.clips_blur2_w_entry = ttk.Entry(opt_r4, width=5); self.clips_blur2_w_entry.insert(0, "320"); self.clips_blur2_w_entry.pack(side=tk.LEFT, padx=(2, 6))
+        ttk.Label(opt_r4, text="H:").pack(side=tk.LEFT); self.clips_blur2_h_entry = ttk.Entry(opt_r4, width=5); self.clips_blur2_h_entry.insert(0, "90"); self.clips_blur2_h_entry.pack(side=tk.LEFT, padx=(2, 8))
 
         self.btn_run_clips = ttk.Button(self.tab_clips, text="🔥 СКАЧАТЬ КЛИПЫ И СОБРАТЬ ЛУЧШИЕ МОМЕНТЫ", command=self.start_clips_pipeline)
         self.btn_run_clips.pack(fill=tk.X, pady=10, ipady=6)
@@ -4158,6 +4818,62 @@ class UnifiedDotaStudioApp:
         if fn:
             self.clips_out_entry.delete(0, tk.END); self.clips_out_entry.insert(0, os.path.normpath(fn))
             self.save_settings()
+
+    def open_clips_blur_selector(self, slot=1):
+        if not CV2_AVAILABLE:
+            messagebox.showerror("Ошибка", "cv2 не установлен!"); return
+        video_p = filedialog.askopenfilename(
+            title=f"Выберите любой клип или VOD для выделения зоны размытия #{slot}",
+            filetypes=[("Видео", "*.mp4 *.mkv *.mov *.avi *.ts"), ("Все", "*.*")]
+        )
+        if not video_p or not os.path.exists(video_p):
+            return
+        cap = cv2.VideoCapture(video_p)
+        total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(total_f * 0.35))
+        ret, frame = cap.read()
+        cap.release()
+        if not ret or frame is None:
+            messagebox.showerror("Ошибка", "Не удалось прочитать кадр!"); return
+
+        fh, fw = frame.shape[:2]
+        preview = frame.copy()
+        rw, rh = max(1, getattr(self, "clips_blur_ref_w", fw)), max(1, getattr(self, "clips_blur_ref_h", fh))
+        # Показываем обе текущие зоны на превью (1-я жёлтая, 2-я голубая)
+        for s_idx, entries, col in (
+            (1, (self.clips_blur_x_entry, self.clips_blur_y_entry, self.clips_blur_w_entry, self.clips_blur_h_entry), (0, 255, 255)),
+            (2, (self.clips_blur2_x_entry, self.clips_blur2_y_entry, self.clips_blur2_w_entry, self.clips_blur2_h_entry), (255, 220, 0)),
+        ):
+            try:
+                cx, cy, cw, ch = (int(e.get()) for e in entries)
+                sx, sy, sw, sh = int(cx * fw / rw), int(cy * fh / rh), int(cw * fw / rw), int(ch * fh / rh)
+                cv2.rectangle(preview, (sx, sy), (sx + sw, sy + sh), col, 2)
+                cv2.putText(preview, f"ZONE {s_idx}", (sx + 4, max(20, sy - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.65, col, 2)
+            except Exception:
+                pass
+
+        win = f"Выделите зону размытия #{slot} мышкой и нажмите ENTER"
+        cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(win, 1280, 720)
+        ux, uy, uw, uh = cv2.selectROI(win, preview, fromCenter=False, showCrosshair=True)
+        cv2.destroyAllWindows()
+        if uw > 15 and uh > 10:
+            target_entries = (
+                (self.clips_blur2_x_entry, self.clips_blur2_y_entry, self.clips_blur2_w_entry, self.clips_blur2_h_entry)
+                if slot == 2 else
+                (self.clips_blur_x_entry, self.clips_blur_y_entry, self.clips_blur_w_entry, self.clips_blur_h_entry)
+            )
+            for e, v in zip(target_entries, (ux, uy, uw, uh)):
+                e.delete(0, tk.END); e.insert(0, str(v))
+            self.clips_blur_ref_w, self.clips_blur_ref_h = fw, fh
+            self.clips_overlay_var.set(True)
+            if slot == 2:
+                self.clips_blur2_var.set(True)
+            else:
+                self.clips_blur_manual_var.set(True)
+            self.save_settings()
+            self.log(f"[КЛИПЫ] Зона размытия #{slot} сохранена: X={ux}, Y={uy}, {uw}x{uh} (кадр {fw}x{fh})")
+            messagebox.showinfo("Готово!", f"Зона размытия #{slot} сохранена:\nX={ux}, Y={uy}, {uw}x{uh} px")
 
     def start_clips_pipeline(self):
         self.save_settings()
@@ -4169,14 +4885,39 @@ class UnifiedDotaStudioApp:
         if not out: messagebox.showerror("Ошибка", "Укажите имя для сохранения!"); return
 
         do_titles = self.clips_titles_var.get()
+        title_anim = self.clips_title_anim_combo.get() if hasattr(self, "clips_title_anim_combo") else CLIP_TITLE_ANIMS[0]
         do_fade = self.clips_fade_var.get()
         do_censor = self.clips_censor_var.get()
         sw_file = self.clips_swears_entry.get().strip()
         do_overlay = self.clips_overlay_var.get()
-        png = self.clips_png_entry.get().strip()
+        manual_boxes = []
+        extra_boxes = []
+        manual_ref = (getattr(self, "clips_blur_ref_w", 1920), getattr(self, "clips_blur_ref_h", 1080))
+        if do_overlay and getattr(self, "clips_blur_manual_var", None) and self.clips_blur_manual_var.get():
+            try:
+                manual_boxes.append((
+                    int(self.clips_blur_x_entry.get()),
+                    int(self.clips_blur_y_entry.get()),
+                    int(self.clips_blur_w_entry.get()),
+                    int(self.clips_blur_h_entry.get()),
+                ))
+            except Exception:
+                messagebox.showerror("Ошибка", "Координаты 1-й зоны размытия должны быть числами!"); return
+        if do_overlay and getattr(self, "clips_blur2_var", None) and self.clips_blur2_var.get():
+            try:
+                b2 = (
+                    int(self.clips_blur2_x_entry.get()),
+                    int(self.clips_blur2_y_entry.get()),
+                    int(self.clips_blur2_w_entry.get()),
+                    int(self.clips_blur2_h_entry.get()),
+                )
+                if manual_boxes:
+                    manual_boxes.append(b2)
+                else:
+                    extra_boxes.append(b2)
+            except Exception:
+                messagebox.showerror("Ошибка", "Координаты 2-й зоны размытия должны быть числами!"); return
 
-        if do_overlay and (not png or not os.path.exists(png)):
-            messagebox.showerror("Ошибка", "PNG для закрытия баннера не найден!"); return
         if do_censor and WHISPER_AVAILABLE and (not sw_file or not os.path.exists(sw_file)):
             messagebox.showerror("Ошибка", "Словарь матов не найден!"); return
 
@@ -4193,7 +4934,11 @@ class UnifiedDotaStudioApp:
                 self.log(f"[КЛИПЫ] Скачано {len(clip_items)}. Накладываю титры и собираю сборник...")
                 build_clips_compilation(clip_items, out, self.ffmpeg_bin,
                                         titles=do_titles, fade=do_fade,
-                                        overlay_png=png if do_overlay else None, log=self.log)
+                                        blur_banner=do_overlay,
+                                        log=self.log, title_anim=title_anim,
+                                        manual_boxes=manual_boxes or None,
+                                        extra_boxes=extra_boxes or None,
+                                        manual_ref=manual_ref)
 
                 if do_censor and WHISPER_AVAILABLE:
                     self.log("[КЛИПЫ] Заглушка матов...")
@@ -4230,13 +4975,22 @@ class UnifiedDotaStudioApp:
         ttk.Button(s_box, text="Выбрать...", command=self.browse_shorts_out_dir).grid(row=1, column=2)
         s_box.columnconfigure(1, weight=1)
 
-        cam_box = ttk.LabelFrame(self.tab_shorts, text=" 2. Позиция вебки Дахака (сверху 1080x600) ", padding="8"); cam_box.pack(fill=tk.X, pady=4)
+        cam_box = ttk.LabelFrame(self.tab_shorts, text=" 2. Позиция вебки (сверху 1080x600; при 2 вебках — рядом по 540x600) ", padding="8"); cam_box.pack(fill=tk.X, pady=4)
         c_row1 = ttk.Frame(cam_box); c_row1.pack(fill=tk.X, pady=3)
-        ttk.Button(c_row1, text="🔍 Выбрать вебку на кадре (мышкой)", command=self.open_shorts_cam_selector).pack(side=tk.LEFT, padx=(0, 15))
+        ttk.Button(c_row1, text="🔍 Вебка 1 (мышкой)", command=lambda: self.open_shorts_cam_selector(1)).pack(side=tk.LEFT, padx=(0, 15))
         ttk.Label(c_row1, text="X:").pack(side=tk.LEFT); self.shorts_cam_x = ttk.Entry(c_row1, width=5); self.shorts_cam_x.insert(0, "1520"); self.shorts_cam_x.pack(side=tk.LEFT, padx=2)
         ttk.Label(c_row1, text="Y:").pack(side=tk.LEFT); self.shorts_cam_y = ttk.Entry(c_row1, width=5); self.shorts_cam_y.insert(0, "720"); self.shorts_cam_y.pack(side=tk.LEFT, padx=2)
         ttk.Label(c_row1, text="W:").pack(side=tk.LEFT); self.shorts_cam_w = ttk.Entry(c_row1, width=5); self.shorts_cam_w.insert(0, "400"); self.shorts_cam_w.pack(side=tk.LEFT, padx=2)
         ttk.Label(c_row1, text="H:").pack(side=tk.LEFT); self.shorts_cam_h = ttk.Entry(c_row1, width=5); self.shorts_cam_h.insert(0, "300"); self.shorts_cam_h.pack(side=tk.LEFT, padx=2)
+
+        c_row2 = ttk.Frame(cam_box); c_row2.pack(fill=tk.X, pady=3)
+        self.shorts_cam2_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(c_row2, text="📷 Вторая вебка", variable=self.shorts_cam2_var).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(c_row2, text="🔍 Вебка 2 (мышкой)", command=lambda: self.open_shorts_cam_selector(2)).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Label(c_row2, text="X:").pack(side=tk.LEFT); self.shorts_cam2_x = ttk.Entry(c_row2, width=5); self.shorts_cam2_x.insert(0, "0"); self.shorts_cam2_x.pack(side=tk.LEFT, padx=2)
+        ttk.Label(c_row2, text="Y:").pack(side=tk.LEFT); self.shorts_cam2_y = ttk.Entry(c_row2, width=5); self.shorts_cam2_y.insert(0, "720"); self.shorts_cam2_y.pack(side=tk.LEFT, padx=2)
+        ttk.Label(c_row2, text="W:").pack(side=tk.LEFT); self.shorts_cam2_w = ttk.Entry(c_row2, width=5); self.shorts_cam2_w.insert(0, "400"); self.shorts_cam2_w.pack(side=tk.LEFT, padx=2)
+        ttk.Label(c_row2, text="H:").pack(side=tk.LEFT); self.shorts_cam2_h = ttk.Entry(c_row2, width=5); self.shorts_cam2_h.insert(0, "300"); self.shorts_cam2_h.pack(side=tk.LEFT, padx=2)
 
         param_box = ttk.LabelFrame(self.tab_shorts, text=" 3. Настройки нарезки ", padding="8"); param_box.pack(fill=tk.X, pady=4)
         self.shorts_count_spin = ttk.Spinbox(param_box, from_=1, to=15, width=5); self.shorts_count_spin.set(5); self.shorts_count_spin.pack(side=tk.LEFT, padx=5)
@@ -4286,7 +5040,7 @@ class UnifiedDotaStudioApp:
             self.shorts_ad_var.set(True)
             self.save_settings()
 
-    def open_shorts_cam_selector(self):
+    def open_shorts_cam_selector(self, slot=1):
         video_p = self.shorts_input_entry.get().strip() or self.cut_input_entry.get().strip()
         if not video_p or not os.path.exists(video_p): messagebox.showerror("Ошибка", "Сначала выберите видео!"); return
         if not CV2_AVAILABLE: messagebox.showerror("Ошибка", "cv2 не установлен!"); return
@@ -4295,27 +5049,59 @@ class UnifiedDotaStudioApp:
         cap.set(cv2.CAP_PROP_POS_FRAMES, int(total_f * 0.35)); ret, frame = cap.read(); cap.release()
         if not ret or frame is None: messagebox.showerror("Ошибка", "Не удалось прочитать кадр!"); return
 
-        win_name = "Выделите ВЕБКУ Дахака мышкой и нажмите ENTER"
+        preview = frame.copy()
+        try:
+            c1x, c1y = int(self.shorts_cam_x.get()), int(self.shorts_cam_y.get())
+            c1w, c1h = int(self.shorts_cam_w.get()), int(self.shorts_cam_h.get())
+            if c1w > 10 and c1h > 10:
+                cv2.rectangle(preview, (c1x, c1y), (c1x + c1w, c1y + c1h), (0, 220, 0), 2)
+                cv2.putText(preview, "CAM 1", (max(10, c1x), max(25, c1y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 220, 0), 2)
+        except Exception:
+            pass
+        if getattr(self, "shorts_cam2_var", None) and self.shorts_cam2_var.get():
+            try:
+                c2x, c2y = int(self.shorts_cam2_x.get()), int(self.shorts_cam2_y.get())
+                c2w, c2h = int(self.shorts_cam2_w.get()), int(self.shorts_cam2_h.get())
+                if c2w > 10 and c2h > 10:
+                    cv2.rectangle(preview, (c2x, c2y), (c2x + c2w, c2y + c2h), (255, 200, 0), 2)
+                    cv2.putText(preview, "CAM 2", (max(10, c2x), max(25, c2y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 200, 0), 2)
+            except Exception:
+                pass
+
+        win_name = f"Выделите ВЕБКУ {slot} мышкой и нажмите ENTER"
         cv2.namedWindow(win_name, cv2.WINDOW_NORMAL); cv2.resizeWindow(win_name, 1280, 720)
-        user_roi = cv2.selectROI(win_name, frame, fromCenter=False, showCrosshair=True); cv2.destroyAllWindows()
+        user_roi = cv2.selectROI(win_name, preview, fromCenter=False, showCrosshair=True); cv2.destroyAllWindows()
 
         ux, uy, uw, uh = user_roi
         if uw > 30 and uh > 30:
-            self.shorts_cam_x.delete(0, tk.END); self.shorts_cam_x.insert(0, str(ux))
-            self.shorts_cam_y.delete(0, tk.END); self.shorts_cam_y.insert(0, str(uy))
-            self.shorts_cam_w.delete(0, tk.END); self.shorts_cam_w.insert(0, str(uw))
-            self.shorts_cam_h.delete(0, tk.END); self.shorts_cam_h.insert(0, str(uh))
+            if slot == 2:
+                self.shorts_cam2_x.delete(0, tk.END); self.shorts_cam2_x.insert(0, str(ux))
+                self.shorts_cam2_y.delete(0, tk.END); self.shorts_cam2_y.insert(0, str(uy))
+                self.shorts_cam2_w.delete(0, tk.END); self.shorts_cam2_w.insert(0, str(uw))
+                self.shorts_cam2_h.delete(0, tk.END); self.shorts_cam2_h.insert(0, str(uh))
+                self.shorts_cam2_var.set(True)
+            else:
+                self.shorts_cam_x.delete(0, tk.END); self.shorts_cam_x.insert(0, str(ux))
+                self.shorts_cam_y.delete(0, tk.END); self.shorts_cam_y.insert(0, str(uy))
+                self.shorts_cam_w.delete(0, tk.END); self.shorts_cam_w.insert(0, str(uw))
+                self.shorts_cam_h.delete(0, tk.END); self.shorts_cam_h.insert(0, str(uh))
             self.save_settings()
-            messagebox.showinfo("Готово!", f"Вебка зафиксирована:\nX={ux}, Y={uy}\nРазмер: {uw}x{uh} px")
+            messagebox.showinfo("Готово!", f"Вебка {slot} зафиксирована:\nX={ux}, Y={uy}\nРазмер: {uw}x{uh} px")
 
     def start_shorts_pipeline(self):
         vid = self.shorts_input_entry.get().strip(); out_dir = self.shorts_out_dir_entry.get().strip()
         if not vid or not os.path.exists(vid): messagebox.showerror("Ошибка", "Выберите видео!"); return
         ad_file = self.shorts_ad_entry.get().strip() if self.shorts_ad_var.get() else ""
         if ad_file and not os.path.exists(ad_file): messagebox.showerror("Ошибка", "Файл рекламы не найден!"); return
+        use_cam2 = getattr(self, "shorts_cam2_var", None) is not None and self.shorts_cam2_var.get()
         try:
             cam_x, cam_y = int(self.shorts_cam_x.get()), int(self.shorts_cam_y.get())
             cam_w, cam_h = int(self.shorts_cam_w.get()), int(self.shorts_cam_h.get())
+            if use_cam2:
+                cam2_x, cam2_y = int(self.shorts_cam2_x.get()), int(self.shorts_cam2_y.get())
+                cam2_w, cam2_h = int(self.shorts_cam2_w.get()), int(self.shorts_cam2_h.get())
+            else:
+                cam2_x = cam2_y = cam2_w = cam2_h = 0
         except: messagebox.showerror("Ошибка", "Координаты должны быть числами!"); return
 
         count = int(self.shorts_count_spin.get()); short_dur = int(self.shorts_dur_slider.get())
@@ -4344,11 +5130,20 @@ class UnifiedDotaStudioApp:
                 self.log(f"[SHORTS] Отобрано моментов: {len(chosen_peaks)}")
 
                 os.makedirs(out_dir, exist_ok=True)
-                stack = (
-                    f"[0:v]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},scale=1080:600:force_original_aspect_ratio=increase,crop=1080:600[cam];"
-                    f"[0:v]crop=1300:1080:310:0,scale=1080:1320:force_original_aspect_ratio=increase,crop=1080:1320[game];"
-                    f"[cam][game]vstack"
-                )
+                if use_cam2 and cam2_w > 10 and cam2_h > 10:
+                    stack = (
+                        f"[0:v]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},scale=540:600:force_original_aspect_ratio=increase,crop=540:600[cam1];"
+                        f"[0:v]crop={cam2_w}:{cam2_h}:{cam2_x}:{cam2_y},scale=540:600:force_original_aspect_ratio=increase,crop=540:600[cam2];"
+                        f"[cam1][cam2]hstack[cam];"
+                        f"[0:v]crop=1300:1080:310:0,scale=1080:1320:force_original_aspect_ratio=increase,crop=1080:1320[game];"
+                        f"[cam][game]vstack"
+                    )
+                else:
+                    stack = (
+                        f"[0:v]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},scale=1080:600:force_original_aspect_ratio=increase,crop=1080:600[cam];"
+                        f"[0:v]crop=1300:1080:310:0,scale=1080:1320:force_original_aspect_ratio=increase,crop=1080:1320[game];"
+                        f"[cam][game]vstack"
+                    )
                 chroma = False
                 if ad_file:
                     ad_cov, ad_green, ad_dur = ad_probe(self.ffmpeg_bin, ad_file)
