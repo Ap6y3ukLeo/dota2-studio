@@ -255,17 +255,20 @@ def _collect_doctor_checks(core, config_path, quick=False, check_api=False):
     except Exception as e:
         add("Конфиг", FAIL, f"{config_path} не читается: {e}", "Проверьте JSON")
 
-    # ключ DeepSeek
+    # ключ DeepSeek (поддержка как открытого, так и зашифрованного через Windows DPAPI)
     key = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
     source = "переменная окружения"
+    key_encrypted = False
     if not key:
-        key = str(cfg.get("deepseek_key", "") or "").strip()
-        source = "studio_config.json"
+        raw_k = str(cfg.get("deepseek_key", "") or "").strip()
+        key_encrypted = raw_k.startswith("dpapi:")
+        key = core._unprotect_secret(raw_k) if hasattr(core, "_unprotect_secret") else raw_k
+        source = "studio_config.json (DPAPI)" if key_encrypted else "studio_config.json"
     if key:
         add("Ключ DeepSeek", OK, f"задан ({source}, {key[:5]}…{key[-2:]})")
         if source == "studio_config.json":
             add("Хранение ключа", WARN, "ключ лежит открытым текстом в studio_config.json",
-                "Лучше задавать DEEPSEEK_API_KEY — файл можно случайно переслать или синхронизировать")
+                "Пересохраните настройки в GUI (зашифруется через Windows DPAPI) или задайте DEEPSEEK_API_KEY")
         if check_api:
             detail, status = _probe_deepseek_api(key)
             add("DeepSeek API", status, detail,
@@ -699,7 +702,8 @@ def _run_montage(core, cfg, plan, config_path):
     core.CONFIG_FILE = merged
 
     # никаких диалогов: пайплайн любит звать messagebox из фонового потока
-    for name in ("showinfo", "showwarning", "showerror"):
+    orig_msgboxes = {name: getattr(core.messagebox, name) for name in ("showinfo", "showwarning", "showerror")}
+    for name in orig_msgboxes:
         setattr(core.messagebox, name, lambda *a, **k: None)
 
     root = tk.Tk()
@@ -710,6 +714,7 @@ def _run_montage(core, cfg, plan, config_path):
     started = time.time()
     state = {"errors": [], "warns": [], "log": None}
     fh = None
+    app = None
 
     try:
         app = core.UnifiedDotaStudioApp(root)
@@ -755,6 +760,14 @@ def _run_montage(core, cfg, plan, config_path):
         print(f"[ОШИБКА] {type(e).__name__}: {e}")
     finally:
         core.CONFIG_FILE = original_config
+        for name, orig_fn in orig_msgboxes.items():
+            setattr(core.messagebox, name, orig_fn)
+        if app is not None:
+            app._ui_alive = False
+        try:
+            root.destroy()
+        except Exception:
+            pass
         shutil.rmtree(run_dir, ignore_errors=True)
         try:
             if fh is not None:
