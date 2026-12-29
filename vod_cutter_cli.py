@@ -221,6 +221,40 @@ def _collect_doctor_checks(core, config_path, quick=False, check_api=False):
         except Exception as e:
             add("Модели whisper", WARN, f"не удалось посмотреть кэш: {e}")
 
+    # TinyASR (Telegram)
+    try:
+        has_tiny_rt = core.tinyasr_runtime_available()
+        has_tiny_assets = core.tinyasr_assets_ready()
+        active_eng = core.active_asr_engine()
+        if has_tiny_rt and has_tiny_assets:
+            add("TinyASR (Telegram)", OK, f"есть (en-ru-uk.tzf + wasmtime), активный ASR: {active_eng}")
+        elif has_tiny_rt:
+            add("TinyASR (Telegram)", OK, f"wasmtime есть (модель ~35 МБ скачается при первом запуске), активный ASR: {active_eng}")
+        else:
+            add("TinyASR (Telegram)", WARN, f"wasmtime не установлен, активный ASR: {active_eng}",
+                "Для ускорения речи на CPU: .venv\\Scripts\\pip.exe install wasmtime")
+    except Exception as e:
+        add("TinyASR (Telegram)", WARN, f"проверка не удалась: {e}")
+
+    # Бесшовная цензура (GTCRN) / RapidOCR / Превью AI
+    try:
+        has_gtcrn_rt = core.seamless_censor_runtime_available()
+        add("Бесшовная цензура (GTCRN)", OK if has_gtcrn_rt else WARN,
+            "есть (sherpa-onnx + gtcrn_simple.onnx)" if (has_gtcrn_rt and core.gtcrn_model_ready()) else
+            ("sherpa-onnx есть (модель 0.5 МБ скачается автоматически)" if has_gtcrn_rt else "не установлен"),
+            "" if has_gtcrn_rt else "pip install sherpa-onnx")
+        has_ocr = core.rapidocr_available()
+        add("RapidOCR (счёт/таймер)", OK if has_ocr else WARN,
+            "есть (ONNX CPU — CV+OCR v4 активен)" if has_ocr else "не установлен",
+            "" if has_ocr else "pip install rapidocr-onnxruntime")
+        has_th = core.thumbnail_ai_available()
+        th_st = core.thumbnail_models_status() if has_th else {}
+        loaded_th = [k for k, ok in th_st.items() if ok]
+        add("Превью AI (эмоции + PNG)", OK if has_th else WARN,
+            f"есть (кэш моделей: {', '.join(loaded_th) or 'скачаются при первом запуске'})" if has_th else "нет onnxruntime/FaceDetectorYN")
+    except Exception as e:
+        add("AI-модули (GTCRN/OCR/Превью)", WARN, f"ошибка проверки: {e}")
+
     # кэш расшифровок
     try:
         n_files, n_bytes = core.transcript_cache_stats()
@@ -700,6 +734,8 @@ def _run_montage(core, cfg, plan, config_path):
         json.dump(cfg, f, ensure_ascii=False, indent=2)
     original_config = core.CONFIG_FILE
     core.CONFIG_FILE = merged
+    if hasattr(core, "_studio_cfg"):
+        core._studio_cfg.CONFIG_FILE = merged
 
     # никаких диалогов: пайплайн любит звать messagebox из фонового потока
     orig_msgboxes = {name: getattr(core.messagebox, name) for name in ("showinfo", "showwarning", "showerror")}
@@ -760,6 +796,8 @@ def _run_montage(core, cfg, plan, config_path):
         print(f"[ОШИБКА] {type(e).__name__}: {e}")
     finally:
         core.CONFIG_FILE = original_config
+        if hasattr(core, "_studio_cfg"):
+            core._studio_cfg.CONFIG_FILE = original_config
         for name, orig_fn in orig_msgboxes.items():
             setattr(core.messagebox, name, orig_fn)
         if app is not None:

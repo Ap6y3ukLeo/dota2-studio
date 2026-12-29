@@ -5,6 +5,12 @@
 !README.md
 !requirements.txt
 !vod_cutter_gui.py
+!vod_cutter_qt.py
+!vod_cutter_cli.py
+!test_studio.py
+!studio/
+!studio/*.py
+!studio_qt/
+!studio_qt/*.py
 
 # ffmpeg.exe (~100 МБ) в репозиторий не кладём — качается отдельно
-!vod_cutter_cli.py

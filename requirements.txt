@@ -4,5 +4,9 @@ opencv-python
 faster-whisper
 yt-dlp
 sv-ttk
+PySide6-Essentials
+wasmtime
+sherpa-onnx
+rapidocr-onnxruntime
 # PyAV 19 убрал параметр metadata_errors, который использует faster-whisper
 av<19
